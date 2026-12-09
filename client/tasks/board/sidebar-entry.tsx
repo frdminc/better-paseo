@@ -8,6 +8,7 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { TASKS_SETTINGS, effectiveCard, type SidebarCount, type TasksSettings } from "../../../shared/tasks-settings";
 import { StatusIcon, useTaskTokens } from "../cards";
 import { useTaskCounts, type CountScope } from "../data";
+import { hostApi, routedPaseo, scopeForOwnHost, useBoardHosts, useMultiHostTaskCounts } from "../data/hosts";
 import { firstPromptStoreFor } from "../data/first-prompt";
 import { subagentFirstPrompts } from "../data/subagent-timeline";
 import { conversationSearchFor } from "../data/search-conversations";
@@ -111,26 +112,47 @@ function useBoardCountScope(paseo: PaseoApi, hostId: string, settings: TasksSett
   }, [params, board.hideSubtasks, board.doneWindow, searching, prompts, promptsVersion, conversations, conversationVersion, home]);
 }
 
-/** Needs input, running and review, in the board's lane order, as the board's filters leave them; needs input in the warning colour. */
+/** Needs input, running and review, in the board's lane order, across all online hosts as the board's filters leave them; needs input in the warning colour. */
 function CountedTasksRow(props: PluginSidebarItemProps & { label: string; mode: Exclude<SidebarCount, "none">; settings: TasksSettings }) {
   const paseo = usePaseo();
+  const hosts = useBoardHosts(props.host);
   const scope = useBoardCountScope(paseo, props.host.id, props.settings);
-  const counts = useTaskCounts(paseo, props.mode === "all", scope, true);
+  const ownScope = useMemo(() => scopeForOwnHost(scope, props.host.id, hosts), [scope, props.host.id, hosts]);
+  const ownCounts = useTaskCounts(paseo, props.mode === "all", ownScope ?? scope, true);
+  const counts = useMultiHostTaskCounts(ownCounts, hosts, props.mode === "all", scope, true, ownScope !== null);
   const dialog = useMemo(() => createQuestionDialogStore(), [paseo]);
   const loadAvailability = useRpc(tasksAvailabilityRpc);
   useSyncExternalStore(dialog.subscribe, () => dialog.get()?.key, () => dialog.get()?.key);
   const latestCards = useRef(counts.questions ?? []);
   latestCards.current = counts.questions ?? [];
   const cards = latestCards.current.filter((card) => !dialog.isSubmitted(card));
-  const submit = async (state: NonNullable<ReturnType<typeof dialog.get>>) => submitQuestion(paseo, state, language,
-    (id) => latestCards.current.find((card) => card.id === id), async (id) => {
-      try {
-        const result = await loadAvailability({ agentIds: [id] });
-        return result.entries.find((entry) => entry.agentId === id)?.availability.blocked.permission;
-      } catch {
-        return unavailableTask({ code: "host_unavailable", detail: null }).issue!;
-      }
-    });
+  const questionPaseo = useMemo(
+    () => (hosts.multi ? routedPaseo(paseo, (id) => {
+      const card = latestCards.current.find((item) => item.id === id);
+      return card?.host?.remote ? hostApi(card.host.id) : null;
+    }) : paseo),
+    [hosts.multi, paseo],
+  );
+  const submit = async (state: NonNullable<ReturnType<typeof dialog.get>>) => {
+    const card = latestCards.current.find((item) => item.id === state.agentId);
+    const targetApi = card?.host?.remote ? (hostApi(card.host.id) ?? paseo) : paseo;
+    return submitQuestion(
+      targetApi,
+      state,
+      language,
+      (id) => latestCards.current.find((item) => item.id === id),
+      async (id) => {
+        const current = latestCards.current.find((item) => item.id === id);
+        if (current?.host?.remote) return undefined;
+        try {
+          const result = await loadAvailability({ agentIds: [id] });
+          return result.entries.find((entry) => entry.agentId === id)?.availability.blocked.permission;
+        } catch {
+          return unavailableTask({ code: "host_unavailable", detail: null }).issue!;
+        }
+      },
+    );
+  };
   if (counts.ready) loadMark("counts.ready");
   const language = useTasksLanguage();
   const parts = sidebarCountParts(counts, counts.ready ? props.mode : "none");
@@ -171,7 +193,7 @@ function CountedTasksRow(props: PluginSidebarItemProps & { label: string; mode: 
         </View>
       </TasksTypography>
     ) : undefined;
-  return <><TasksRow {...props} trailing={trailing} /><TaskQuestionDialog store={dialog} paseo={paseo} cardById={(id) => latestCards.current.find((card) => card.id === id)} submit={submit} cards={cards} compact={props.layout.compact} theme={props.theme} language={language} onOpen={(id) => {
+  return <><TasksRow {...props} trailing={trailing} /><TaskQuestionDialog store={dialog} paseo={questionPaseo} cardById={(id) => latestCards.current.find((card) => card.id === id)} submit={submit} cards={cards} compact={props.layout.compact} theme={props.theme} language={language} onOpen={(id) => {
     const card = latestCards.current.find((item) => item.id === id);
     const token = requestBoardOpen(props.host.id, card?.subagent ? card.parent?.id ?? id : id);
     dialog.close();
