@@ -362,7 +362,7 @@ export function createTurnFooterStore(
     const refsOn = turnRefsEnabled || getEnhancerPreferences().turnReferences;
     const wantsRef = (footer: CompletedTurnFooter) => refsOn && !!footer.turnId && !queriedRefTurns.has(footer.turnId);
     for (const footer of completed) {
-      if (unseenUsage(footer) || footer.model === undefined || footer.thinkingOptionId === undefined) {
+      if (unseenUsage(footer) || wantsRef(footer) || footer.model === undefined || footer.thinkingOptionId === undefined) {
         since = Math.min(since, Math.min(footer.at, footer.completedAt) - RECORD_EARLY_MS);
       }
     }
@@ -404,13 +404,12 @@ export function createTurnFooterStore(
     const recoveredModels = sessionModels.length ? assignSessionModels(sessionModels, completed) : null;
     const next: Footers = new Map();
     for (const footer of completed) {
-      const record = unseen(footer) ? fallback?.get(footer)?.usage : undefined;
-      if (footer.turnId) footer.usage = usageByTurn.get(footer.turnId) ?? record;
-      else footer.usage ??= record;
       const assigned = fallback?.get(footer);
       const recordUsage = unseenUsage(footer) ? assigned?.usage : undefined;
       if (footer.turnId) footer.usage = usageByTurn.get(footer.turnId) ?? recordUsage;
       else footer.usage ??= recordUsage;
+      const ref = (footer.turnId ? refByTurn.get(footer.turnId) : undefined) ?? assigned?.ref;
+      if (ref !== undefined) footer.ref = ref;
       const recovered = recoveredModels?.get(footer);
       if (assigned?.model !== undefined) footer.model = assigned.model;
       else if (recovered?.model !== undefined) footer.model = recovered.model;
@@ -420,7 +419,7 @@ export function createTurnFooterStore(
       const value = previous?.completedAt === footer.completedAt && previous.startedAt === footer.startedAt &&
         previous.durationMs === footer.durationMs && previous.turnId === footer.turnId && previous.endsTurn === footer.endsTurn &&
         previous.trailingQuestion?.callId === footer.trailingQuestion?.callId &&
-        previous.usage === footer.usage && previous.model === footer.model &&
+        previous.usage === footer.usage && previous.ref === footer.ref && previous.model === footer.model &&
         previous.thinkingOptionId === footer.thinkingOptionId ? previous : footer;
       let at = next.get(footer.at);
       if (!at) next.set(footer.at, at = new Map());

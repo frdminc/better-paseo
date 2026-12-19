@@ -186,7 +186,10 @@ export function registerTurnUsageServer(
       const refsOn = refSettings?.turnReferences === true;
       if ((agent.provider === "claude" || refsOn) && outcome.kind === "completed" && items.length === 0) {
         try {
-          if (paseo) items = await readTurnItems(paseo.agents.ref(agent.id).timeline, turnId);
+          if (paseo) {
+            const source = paseo.agents.ref(agent.id).timeline;
+            items = refsOn ? await readTurnItems(source, turnId) : await readTurnTail(source, turnId);
+          }
         } catch {
           // A failed timeline read costs error detection, never the turn record.
         }
