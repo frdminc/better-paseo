@@ -40,6 +40,7 @@ import { DisclosureHeader, type DisclosureHeaderProps } from "../../client/ui/di
 import { PathText } from "../../client/ui/path-text";
 import { CurrentMarker } from "../../client/details/current-marker";
 import { useReducedMotion } from "../../client/ui/use-reduced-motion";
+import { StickyStepContext, StickyStripeContext } from "../../client/details/sticky-step";
 import { BlockPlacementContext, type BlockEntry } from "../../client/details/contracts";
 import { buildThemeTokens, radiusV2 } from "../../client/components/theme-tokens";
 import { ToolCallout, toolRowCopyItems } from "../../client/components/tool-callouts";
@@ -51,7 +52,7 @@ import { classifyTool, type ToolCallView } from "../../client/tools/classify";
 import { resetEnhancerPreferences, updateEnhancerPreferences } from "../../client/preferences";
 import { Animated, StyleSheet } from "./helpers/rn-mock";
 import { MENU } from "../../client/ui/menu/menu-model";
-import { ToolbarCopyButton } from "../../client/ui/toolbar-button";
+import { ToolbarButton, ToolbarCopyButton } from "../../client/ui/toolbar-button";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -98,9 +99,9 @@ afterEach(() => {
 
 describe("details row press zones and registration", () => {
   it.each([
-    { surface: "#ffffff", foreground: "#111111", alpha: 0.06 },
-    { surface: "#181818", foreground: "#eeeeee", alpha: 0.08 },
-  ])("uses a translucent highlight over plain and striped $surface backgrounds", ({ surface, foreground, alpha }) => {
+    { surface: "#ffffff", foreground: "#111111", alpha: 0.06, stripeAlpha: 0.04 },
+    { surface: "#181818", foreground: "#eeeeee", alpha: 0.08, stripeAlpha: 0.045 },
+  ])("uses a translucent highlight over plain and striped $surface backgrounds", ({ surface, foreground, alpha, stripeAlpha }) => {
     const themed = buildThemeTokens({ surface0: surface, surface1: surface, surface2: surface, border: surface,
       foreground, foregroundMuted: foreground, accent: "#0000ff", accentForeground: "#ffffff",
       statusSuccess: "#198754", statusWarning: "#a36a00", statusDanger: "#d92d20" });
@@ -112,7 +113,8 @@ describe("details row press zones and registration", () => {
     expect(Number(match![4])).toBe(alpha);
     const background = parseInt(surface.slice(1, 3), 16);
     const ink = Number(match![1]);
-    const stripe = background * (1 - 0.04) + ink * 0.04;
+    expect(themed.row.stripe).toBe(`rgba(${ink}, ${ink}, ${ink}, ${stripeAlpha})`);
+    const stripe = background * (1 - stripeAlpha) + ink * stripeAlpha;
     const composite = (base: number) => base * (1 - alpha) + ink * alpha;
     expect(Math.abs(composite(background) - background)).toBeGreaterThan(5);
     expect(Math.abs(composite(stripe) - stripe)).toBeGreaterThan(5);
@@ -282,6 +284,38 @@ describe("tool menu copy order", () => {
     act(() => row().props.onPress());
     expect(row().props.accessibilityState).toEqual({ expanded: false });
   });
+  it("overlays desktop sidebar step actions at the cell edge and reveals them on hover or focus", () => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
+    const copy = vi.fn();
+    const stripe = "rgba(17, 17, 17, 0.04)";
+    const leading = { width: 24, content: <React.Fragment>12</React.Fragment> };
+    render(<StickyStepContext.Provider value={{ cellInsets: { left: 16, right: 12 } }}>
+      <StickyStripeContext.Provider value={stripe}>
+        {header({ leading, actions: <ToolbarButton icon="Copy" tokens={tokens} label="Copy command" onPress={copy} /> })}
+      </StickyStripeContext.Provider>
+    </StickyStepContext.Provider>, false);
+    const actions = () => row().find((node) => String(node.type) === "View" && node.props.testID === "timeline-row-actions");
+    const backdrop = () => actions().findAll((node) => String(node.type) === "View" && node.props.testID === "row-action-fade");
+    expect(StyleSheet.flatten(actions().props.style)).toMatchObject({ position: "absolute", right: 0, opacity: 0 });
+    expect(StyleSheet.flatten(actions().props.style).backgroundColor).toBeUndefined();
+    expect(actions().props.pointerEvents).toBe("none");
+    expect(backdrop()).toHaveLength(0);
+    act(() => state.handlers.get("pointerenter")?.forEach((handler) => handler({ pointerType: "mouse" })));
+    expect(actions().props.pointerEvents).toBe("auto");
+    expect(backdrop()[0]!.props.pointerEvents).toBe("none");
+    expect(StyleSheet.flatten(backdrop()[0]!.props.style)).toMatchObject({
+      maskImage: "linear-gradient(to right, transparent, black 20px)",
+      backgroundImage: `linear-gradient(${tokens.row.hover}, ${tokens.row.hover}), linear-gradient(${stripe}, ${stripe})`,
+    });
+    act(() => buttons("Copy command")[0]!.props.onPress({ stopPropagation() {} }));
+    expect(copy).toHaveBeenCalledOnce();
+    act(() => state.handlers.get("pointerleave")?.forEach((handler) => handler({ pointerType: "mouse" })));
+    expect(actions().props.pointerEvents).toBe("none");
+    act(() => actions().props.onFocus({ target: { matches: () => true } }));
+    expect(actions().props.pointerEvents).toBe("auto");
+    act(() => actions().props.onBlur());
+    expect(actions().props.pointerEvents).toBe("none");
+  });
   it.each(fixtures)("renders %s copies in design order", (_name, data, expected) => {
     render(<ToolCallout data={data} tokens={tokens} previewKey="tool:preview" />);
     act(() => row().props.onLongPress());
@@ -305,14 +339,30 @@ describe("tool menu copy order", () => {
     act(() => row().props.onLongPress());
     expect(menuLabels()).toEqual([...labels, "Open details", "Expand in timeline"]);
   });
-  it("opens an image viewer on tap and puts View image first after the copies", () => {
+  it("opens an image viewer from its path and puts View image first after the copies", () => {
     const data = call("Read", { type: "read", filePath: "/w/screen.png" });
     render(<ToolCallout data={data} tokens={tokens} previewKey="image:preview" imageFile={{ dataUri: "data:image/png;base64,AA", width: 1440, height: 900, bytes: 219136, error: null }} />);
-    act(() => row().props.onPress()); expect(state.open).not.toHaveBeenCalled();
+    act(() => buttons("/w/screen.png")[0]!.props.onPress());
+    expect(state.open).not.toHaveBeenCalled();
+    expect(row().props["aria-expanded"]).toBe(false);
     expect(renderer!.root.findAllByType("ImageViewer" as never)).toHaveLength(1);
     act(() => row().props.onLongPress()); expect(menuLabels().slice(-3)).toEqual(["View image", "Open details", "Expand in timeline"]);
     expect(textOf(renderer!.root)).toContain("1440 × 900 · PNG · 214 KB");
   });
+  it("opens grouped file details from the row body on touch", () => {
+    const read = call("Read", { type: "read", filePath: "/w/log.txt", content: "content" });
+    render(<ToolCallout data={read} groupCalls={[read, read]} tokens={tokens} previewKey="file:group" />);
+    act(() => row().props.onPress());
+    expect(state.open).toHaveBeenCalledWith("agent", "file:group");
+  });
+
+  it("opens the image viewer from the row body on touch", () => {
+    const read = call("Read", { type: "read", filePath: "/w/screen.png" });
+    render(<ToolCallout data={read} tokens={tokens} previewKey="image:row" imageFile={{ dataUri: "data:image/png;base64,AA", width: 10, height: 10, bytes: 50, error: null }} />);
+    act(() => row().props.onPress());
+    expect(renderer!.root.findAllByType("ImageViewer" as never)).toHaveLength(1);
+  });
+
   it("registers only the merged head and copies the head's command", () => {
     const head = fixtures[0]![1]; render(<ToolCallout data={head} groupCalls={[head, head]} tokens={tokens} previewKey="merged:preview" />);
     expect(state.register).toHaveBeenCalledTimes(1);
@@ -322,6 +372,32 @@ describe("tool menu copy order", () => {
 
 const todo = { id: "todo", phaseName: "Checklist Progress", tasks: [{ id: "t", title: "Fix the bug", status: "pending" as const, phase: "" }] };
 describe("other detail callers", () => {
+  it.each([
+    { exitCode: 0, timelineCard: false, mark: null },
+    { exitCode: 2, timelineCard: false, mark: "✗ 2" },
+    { exitCode: 0, timelineCard: true, mark: null },
+    { exitCode: 2, timelineCard: true, mark: "✗ 2" },
+  ])("renders exit $exitCode on the row (timelineCard=$timelineCard)", ({ exitCode, timelineCard, mark }) => {
+    const data = call("Bash", { type: "shell", command: "npm test", output: "done", exitCode, durationMs: 1200 });
+    const leading = timelineCard ? undefined : { width: 24, content: <>12</> };
+    render(<ToolCallout data={data} tokens={tokens} leading={leading} timelineCard={timelineCard} />, false);
+    const rendered = textOf(row());
+    expect(rendered).toContain("1.2s");
+    if (mark) expect(rendered).toContain(mark);
+    else expect(rendered).not.toMatch(/[✓✗]/);
+    expect(row().props.accessibilityLabel).toContain(`exit ${exitCode}`);
+  });
+
+  it.each([false, true])("marks errors without an exit code (timelineCard=%s)", (timelineCard) => {
+    const data = classifyTool({
+      name: "Read", status: "failed", error: "File not found",
+      detail: { type: "read", filePath: "/w/missing.txt" },
+    });
+    const leading = timelineCard ? undefined : { width: 24, content: <>12</> };
+    render(<ToolCallout data={data} tokens={tokens} leading={leading} timelineCard={timelineCard} />, false);
+    expect(textOf(row())).toContain("✗");
+  });
+
   it.each([
     ["completed", "Background command \"Build project\" completed (exit code 0)", "命令已完成"],
     ["failed", "Agent \"Review project\" failed: error", "子任务失败"],
@@ -379,13 +455,39 @@ describe("other detail callers", () => {
     expect(state.register.mock.calls[0]![0].subtitle).toEqual(["已完成", "3 步", "12s"]);
     expect(state.register.mock.calls[0]![0].title).toBe("思考");
   });
+  it.each(["simple", "standard"] as const)("folds Tasks at %s and wraps every title on switching to detailed", (timelineLevel) => {
+    updateEnhancerPreferences({ timelineLevel });
+    const tasks = [...todo.tasks, { ...todo.tasks[0]!, id: "other", title: "Verify the change" }];
+    render(<TaskList data={{ ...todo, tasks }} tokens={tokens} />);
+    const titles = () => renderer!.root.findAll((node) => String(node.type) === "Text" && /^\d+\. /.test(textOf(node)));
+    expect(titles()).toHaveLength(0);
+    act(() => renderer!.root.findByProps({ testID: "details-chevron" }).props.onPress({ stopPropagation() {} }));
+    expect(titles().map((title) => title.props.numberOfLines)).toEqual([1, 1]);
+    act(() => titles()[0]!.props.onPress());
+    act(() => updateEnhancerPreferences({ timelineLevel: "detailed" }));
+    expect(titles().map((title) => title.props.numberOfLines)).toEqual([0, 0]);
+    act(() => titles()[0]!.props.onPress());
+    expect(titles().map((title) => title.props.numberOfLines)).toEqual([1, 0]);
+    act(() => updateEnhancerPreferences({ timelineLevel }));
+    expect(titles()).toHaveLength(0);
+  });
+  it("lets a folded checklist open without the details panel", () => {
+    updateEnhancerPreferences({ blockDetails: false, timelineLevel: "standard" });
+    render(<TaskList data={todo} tokens={tokens} />);
+    const titles = () => renderer!.root.findAll((node) => String(node.type) === "Text" && textOf(node) === "1. Fix the bug");
+    expect(titles()).toHaveLength(0);
+    act(() => buttons().find((node) => node.props.accessibilityState?.expanded === false)!.props.onPress());
+    expect(titles()).toHaveLength(1);
+  });
   it("registers a todo checklist and copies its plain checklist", () => {
+    updateEnhancerPreferences({ timelineLevel: "detailed" });
     render(<TaskList data={todo} tokens={tokens} />);
     const entry = state.register.mock.calls[0]![0] as BlockEntry;
     expect(entry.kind).toBe("todo"); expect(entry.copies()[0]!.text).toBe("- [ ] Fix the bug");
     act(() => row().props.onLongPress()); expect(menuLabels()).toEqual(["Copy", "Open details", "Collapse in timeline"]);
   });
   it.each([false, true])("shows checklist progress when details are enabled (compact=%s)", (compact) => {
+    updateEnhancerPreferences({ timelineLevel: "detailed" });
     const tasks = ["Read", "Build", "Check", "Report"].map((title, index) => ({
       id: String(index), title, phase: "", status: index === 0 ? "completed" as const : "pending" as const,
     }));
@@ -409,6 +511,7 @@ describe("other detail callers", () => {
     expect(headerOrder()).toEqual(["Tasks", "spacer", "4/4", "All done", "CircleCheck"]);
   });
   it("opens the checklist row menu from a task title instead of the old press preview", () => {
+    updateEnhancerPreferences({ timelineLevel: "detailed" });
     render(<TaskList data={todo} tokens={tokens} />);
     const title = renderer!.root.find((node) => String(node.type) === "Text" && node.props.onLongPress && textOf(node) === "1. Fix the bug");
     expect(title.props.delayLongPress).toBe(500);

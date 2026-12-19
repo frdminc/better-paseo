@@ -203,6 +203,48 @@ describe("Tasks sidebar entry, opt-in", () => {
     expect(fake.openSubscriptions()).toBe(0);
     expect(tasksEnabled()).toBe(false);
   });
+
+  it("defaults sidebar counts to hidden on compact native layouts and keeps them active on web and tablets (#94)", async () => {
+    const holder = globalThis as Record<string, unknown>;
+    let stored: string | null = null;
+    holder.__betterPaseoDeviceTasksStorageForTests = {
+      read: () => stored,
+      write: (next: string) => { stored = next; },
+    };
+    onTestFinished(() => { delete holder.__betterPaseoDeviceTasksStorageForTests; });
+    host.settings = { ...DEFAULT_TASKS_SETTINGS, enabled: true, sidebar: { count: "all" } };
+    const entry = (layout: { compact: boolean; platform: "ios" | "android" | "web" }) =>
+      React.createElement(TasksSidebarEntry, {
+        ...hostProps,
+        layout,
+        currentScreen: null,
+        openScreen: vi.fn(),
+        openPopover: vi.fn(),
+      });
+    // Compact native (phone): defaults to "none", opens no subscriptions.
+    await mount(entry({ compact: true, platform: "ios" }));
+    expect(renderer!.root.findAll((node) => (node.type as unknown) === "SidebarRow")).toHaveLength(1);
+    expect(fake.openSubscriptions()).toBe(0);
+    expect(fake.calls.filter((call) => call.method === "agents.list" || call.method === "workspaces.list")).toEqual([]);
+
+    // Explicit per-device override on phone re-enables sidebar counts.
+    const { deviceTasksStore } = await import("../../client/tasks/device-preferences");
+    await act(async () => { await deviceTasksStore().update({ sidebarCount: "all" }); });
+    expect(fake.openSubscriptions()).toBeGreaterThan(0);
+
+    // Clear local override back to default and check compact web + non-compact native tablet.
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    stored = null;
+    delete holder.__betterPaseoDeviceTasksRuntime;
+    await mount(entry({ compact: true, platform: "web" }));
+    expect(fake.openSubscriptions()).toBeGreaterThan(0);
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    delete holder.__betterPaseoDeviceTasksRuntime;
+    await mount(entry({ compact: false, platform: "ios" }));
+    expect(fake.openSubscriptions()).toBeGreaterThan(0);
+  });
 });
 
 describe("Tasks board screen, opt-in", () => {
@@ -255,7 +297,7 @@ describe("Tasks board screen, opt-in", () => {
     });
     expect(textOf(renderer!.root)).toContain("The Tasks board is off");
     expect(textOf(renderer!.root)).toContain("Tasks board in Better Paseo's settings");
-    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(rpc).toHaveBeenCalledTimes(1);
     expect(host.settingsHooks).toBe(0);
     expect(fake.openSubscriptions()).toBe(0);
   });
@@ -429,7 +471,7 @@ describe("Tasks registrations, opt-in", () => {
       const plugin = client(offRecord);
       contributeTasks(plugin.value as never);
       await flush();
-      expect(plugin.value.rpc).toHaveBeenCalledTimes(2);
+      expect(plugin.value.rpc).toHaveBeenCalledTimes(1);
       expect(plugin.kinds()).toEqual(["screen"]);
       expect(tasksEnabled()).toBe(false);
       expect(vi.getTimerCount()).toBe(0);
@@ -493,7 +535,7 @@ describe("Tasks registrations, opt-in", () => {
     const plugin = client(() => Promise.resolve({ status: "ready", revision: "1", values: { enabled: true } }));
     contributeTasks(plugin.value as never);
     await flush();
-    expect(plugin.value.rpc).toHaveBeenCalledWith(titleLanguageRpc, { language: "zh" });
+    expect(plugin.value.rpc).not.toHaveBeenCalledWith(titleLanguageRpc, expect.anything());
     expect(Object.fromEntries(plugin.active.map((entry) => [entry.kind, typeof entry.title === "function" ? entry.title() : entry.title]))).toEqual({
       screen: "任务",
       sidebar: "任务",
@@ -502,7 +544,7 @@ describe("Tasks registrations, opt-in", () => {
     updateEnhancerPreferences({ language: "en" });
     resolveTasksLanguage();
     await flush();
-    expect(plugin.value.rpc).toHaveBeenCalledWith(titleLanguageRpc, { language: "en" });
+    expect(plugin.value.rpc).not.toHaveBeenCalledWith(titleLanguageRpc, expect.anything());
     expect(Object.fromEntries(plugin.active.map((entry) => [entry.kind, typeof entry.title === "function" ? entry.title() : entry.title]))).toEqual({
       screen: "Tasks",
       sidebar: "Tasks",

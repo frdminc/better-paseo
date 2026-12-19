@@ -55,10 +55,12 @@ vi.mock("../../client/components/hub-live", () => ({ TimelineTailHub: () => null
 vi.mock("../../client/components/turn-footer", () => ({ AssistantFooter: () => null }));
 vi.mock("../../client/components/system-card", () => ({ SystemCard: () => null }));
 vi.mock("../../client/components/markdown/markdown-view", () => ({ MarkdownView: () => null }));
-vi.mock("../../client/timeline-tail", () => ({ useTextItemTailKey: () => ({ key: "reply-key", previous: null }),
+vi.mock("../../client/timeline-tail", () => ({ textItemTailKey: (kind: string, at: number) => `${kind}:${at}`, useTextItemTailKey: () => ({ key: "reply-key", previous: null }),
   useNoteTimelineItem: () => {}, useIsTimelineTail: () => false, useTimelineTailAt: () => null }));
 vi.mock("../../client/timeline-order", () => ({
+  useHiddenQuestion: () => false,
   useHasEntryAfter: () => false, useNextEntryIsRow: () => false, useTimelineEntry() {},
+  useChecklistBelow: () => ({ anythingBelow: false, rowBelow: false, boundaryBelow: false }),
   useTimelineToolGroup: () => ({ group: null, anythingBelow: false, rowBelow: false, copiesBelow: 0, copiesBelowHeight: 0 }),
 }));
 vi.mock("../../client/host-row-gap", () => ({ useHostStacksRows: () => false }));

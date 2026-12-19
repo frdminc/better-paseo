@@ -1,3 +1,4 @@
+import { pluginRoot } from "../components/focus-ring";
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Animated, Modal, Platform, Pressable, StyleSheet, Text, View, type ViewStyle, type StyleProp, type ViewProps, type GestureResponderEvent } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
@@ -60,13 +61,49 @@ export interface ToolbarMetrics {
 export const TOOLBAR_METRICS: ToolbarMetrics = { button: 24, icon: 14 };
 export const ToolbarMetricsContext = createContext<ToolbarMetrics>(TOOLBAR_METRICS);
 
-/** One copy button as a toolbar that folds them into "⋯" knows it. */
+/**
+ * The space between a toolbar's buttons. Content that wraps several of its
+ * buttons in one view (copies, a question's controls) spaces them with it, so
+ * they keep the toolbar's rhythm: 0 in the phone drawer, where touch targets abut.
+ * Null outside a panel toolbar.
+ */
+export const ToolbarGapContext = createContext<number | null>(null);
+
+/** A row of a content's toolbar buttons, spaced as the toolbar it sits in spaces its own. */
+export function ToolbarGroup({ style, children }: { style?: StyleProp<ViewStyle>; children?: ReactNode }) {
+  const gap = useContext(ToolbarGapContext) ?? space.xs;
+  return <View style={[{ flexDirection: "row", alignItems: "center", gap }, style]}>{children}</View>;
+}
+
+/**
+ * A number among a toolbar's buttons (the text size, a pager's `2 / 3`): one
+ * style for all, 13 beside touch-sized buttons and 12 beside pointer ones.
+ */
+export function ToolbarNumber({ tokens, children, testID }: { tokens: ExtendedThemeTokens; children: ReactNode; testID?: string }) {
+  const metrics = useContext(ToolbarMetricsContext);
+  return <Text testID={testID} selectable={false} style={[unselectable, styles.number, {
+    color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: metrics.button >= 36 ? 13 : 12 }]}>{children}</Text>;
+}
+
+/**
+ * One button as a toolbar that folds them into "⋯" knows it: a copy, or a
+ * content's own button that may go into the same menu (a render / raw toggle,
+ * the translate button).
+ */
 export interface CopyOverflowItem {
   label: string;
   icon: string;
+  /**
+   * Drawn in the menu instead of `icon`, which then only names its state (a
+   * change of `icon` redraws the menu): a glyph that is not a Lucide name.
+   */
+  leading?: ReactNode;
   /** The text, or undefined when it is built only on a press: such a button is never dropped as empty. */
   text: string | undefined;
+  /** The press: the copy, or the folded button's own action. */
   copy(): void;
+  /** Absent for a copy; "view" for a toggle of what the body shows, "translate" for the translate button. */
+  kind?: "view" | "translate";
 }
 
 /**
@@ -74,7 +111,8 @@ export interface CopyOverflowItem {
  * `client/details/chrome/copy-overflow.tsx`): each `ToolbarCopyButton` under
  * it registers, in the order it mounts, and draws only while `shows` says so.
  * The others are folded into the toolbar's "⋯" menu, or dropped as empty or
- * a repeat of an earlier one.
+ * a repeat of an earlier one. A `ToolbarFoldButton` and the timeline
+ * translate button register too, and fold with the copies.
  */
 export interface CopyOverflow {
   register(key: string, read: () => CopyOverflowItem): () => void;
@@ -85,6 +123,13 @@ export interface CopyOverflow {
   copiedColor?: string;
 }
 export const CopyOverflowContext = createContext<CopyOverflow | null>(null);
+
+/**
+ * A toolbar that wants to know whether it carries a pager (the details
+ * toolbar: on a phone it then folds its actions into "⋯"). A `ToolPager`
+ * under it calls this on mount and the returned function on unmount.
+ */
+export const ToolbarPagerContext = createContext<(() => () => void) | null>(null);
 
 /**
  * Buttons under it speak their label in the reader's language too. Toolbar
@@ -146,6 +191,7 @@ export function ToolbarItem({
   outlined = false,
   timelineAction = false,
   buttonStyle,
+  insetFillWidth,
   hitSlop,
   accessibilityLabel = label,
   busy,
@@ -165,6 +211,7 @@ export function ToolbarItem({
   iconSize?: number;
   iconBackground?: string;
   buttonStyle?: StyleProp<ViewStyle>;
+  insetFillWidth?: number;
   /**
    * Applied last, over the toolbar's own disabled and hover looks, for a
    * button with its own pressed appearance.
@@ -255,12 +302,12 @@ export function ToolbarItem({
     return liftStackingRow(anchorRef.current as unknown as DomBox | null);
   }, [Boolean(details), open, sideMode, side]);
   const bubble = details ? <ToolbarDetailsFrame tokens={tokens} side={side}>{details}</ToolbarDetailsFrame> : (
-    <View style={[styles.tooltip, tooltipLook(tokens)]}>
+    <TooltipBubble tokens={tokens}>
       <Text selectable={false} numberOfLines={1}
         style={[styles.tooltipText, unselectable, { color: tokens.foreground, fontFamily: tokens.fontUi }]}>
         {toolbarLabel(label, preferences.language)}
       </Text>
-    </View>
+    </TooltipBubble>
   );
   return (
     // Every web View is its own stacking context (`z-index: 0`), so the name
@@ -293,8 +340,9 @@ export function ToolbarItem({
           sized && { width: metrics.button, height: metrics.button, borderRadius: metrics.button / 2 },
           Platform.OS === "web" && onPress && styles.pointer,
           outlined && styles.outlined,
-          outlined && { borderColor: tokens.v2.border },
+          outlined && floatEdge(edgeTone(tokens.v2.border, tokens.foreground, tokens.isDark)),
           buttonStyle,
+          insetFillWidth !== undefined && { width: insetFillWidth },
           square && { borderRadius: timelineActionRadius },
           square && !insetFill && !disabled && (hovered || pressed || keyFocused) && { backgroundColor: timelineActionFill(tokens, pressed) },
           disabled && styles.disabled,
@@ -309,7 +357,7 @@ export function ToolbarItem({
           // Inserting the fill on press removes the SVG that received pointer down.
           if (insetFill) {
             return <View pointerEvents="none" testID="toolbar-icon-fill"
-              style={{ width: timelineActionSize, height: timelineActionSize, borderRadius: timelineActionRadius,
+              style={{ width: insetFillWidth ?? timelineActionSize, height: timelineActionSize, borderRadius: timelineActionRadius,
                 alignItems: "center", justifyContent: "center",
                 backgroundColor: !disabled && (hovered || pressed || keyFocused) ? timelineActionFill(tokens, pressed) : "transparent" }}>{content}</View>;
           }
@@ -389,10 +437,10 @@ export function AnchoredToolbarDetails({ anchor, close, children, tokens, width 
   }, [movable, bounds, Boolean(origin)]);
   return (
     <Modal visible transparent animationType="none" onRequestClose={close} onShow={() => { setShown(true); measure(); }} statusBarTranslucent>
-      <Pressable accessibilityRole="button" accessibilityLabel="Close preview"
+      <Pressable {...pluginRoot} accessibilityRole="button" accessibilityLabel="Close preview"
         onPress={close} style={StyleSheet.absoluteFill} />
       <SafeInset pointerEvents="box-none" style={StyleSheet.absoluteFill}>
-        <View ref={stageRef} collapsable={false} testID="toolbar-details-stage" pointerEvents="box-none"
+        <View {...pluginRoot} ref={stageRef} collapsable={false} testID="toolbar-details-stage" pointerEvents="box-none"
           onLayout={measure} style={{ flex: 1 }}>
           <View ref={panelRef} testID="toolbar-details-panel" accessibilityViewIsModal
             pointerEvents={origin ? "auto" : "none"} accessibilityElementsHidden={!origin}
@@ -428,6 +476,46 @@ export function ToolbarDetailsFrame({ tokens, children, side = "above", ready = 
 }
 
 /**
+ * Registers `item` with the toolbar's overflow, if any, and says whether the
+ * button draws in place. Null registers nothing: a button that draws nothing.
+ */
+export function useOverflowSlot(item: CopyOverflowItem | null): boolean {
+  const overflow = useContext(CopyOverflowContext);
+  const key = useId();
+  const latest = useRef<CopyOverflowItem | null>(null);
+  latest.current = item;
+  const present = item !== null;
+  // Registered once, so the button keeps its place while its text grows.
+  const register = overflow?.register;
+  const update = overflow?.update;
+  useLayoutEffect(() => present ? register?.(key, () => latest.current!) : undefined, [register, key, present]);
+  useLayoutEffect(() => {
+    if (present) update?.(key);
+  }, [update, key, present, item?.label, item?.icon, item?.text]);
+  return !overflow || !present || overflow.shows(key);
+}
+
+/**
+ * A content's toolbar button that the details toolbar may fold into its "⋯"
+ * with the copies when the row is full: a render / raw toggle. Anywhere else
+ * it is a plain `ToolbarButton`.
+ */
+export function ToolbarFoldButton(props: ToolbarButtonProps) {
+  const shows = useOverflowSlot({ label: props.label, icon: props.icon, text: undefined, copy: props.onPress, kind: "view" });
+  return shows ? <ToolbarButton {...props} /> : null;
+}
+
+/**
+ * An action among the content's right-hand buttons (open the file, its
+ * folder) that the details toolbar folds into its "⋯" with the copies, in
+ * their place, when the row is full. Anywhere else a plain `ToolbarButton`.
+ */
+export function ToolbarActionButton(props: ToolbarButtonProps) {
+  const shows = useOverflowSlot({ label: props.label, icon: props.icon, text: undefined, copy: props.onPress });
+  return shows ? <ToolbarButton {...props} /> : null;
+}
+
+/**
  * A toolbar button that copies; its icon turns into a check for 1.2 s once the
  * text is on the clipboard. Under a `CopyOverflowContext` it draws only while
  * that toolbar has room for it and it is not empty or a repeat.
@@ -448,17 +536,8 @@ export function ToolbarCopyButton({ text, icon = "Copy", label, tokens, align, o
     if (value) void copy(value, { feedback: "icon", label });
   }, [copy, text]);
   const overflow = useContext(CopyOverflowContext);
-  const key = useId();
-  const latest = useRef<CopyOverflowItem>(null!);
-  latest.current = { label, icon, text: typeof text === "string" ? text : undefined, copy: onPress };
-  // Registered once, so the button keeps its place while its text grows.
-  const register = overflow?.register;
-  const update = overflow?.update;
-  useLayoutEffect(() => register?.(key, () => latest.current), [register, key]);
-  useLayoutEffect(() => {
-    update?.(key);
-  }, [update, key, label, icon, text]);
-  if (overflow && !overflow.shows(key)) return null;
+  const shows = useOverflowSlot({ label, icon, text: typeof text === "string" ? text : undefined, copy: onPress });
+  if (!shows) return null;
   return (
     <ToolbarButton
       icon={copied ? "Check" : icon}
@@ -471,6 +550,11 @@ export function ToolbarCopyButton({ text, icon = "Copy", label, tokens, align, o
       timelineAction={timelineAction}
     />
   );
+}
+
+/** The bubble a hover name is drawn in, for other hover hints to share. */
+export function TooltipBubble({ tokens, children }: { tokens: ExtendedThemeTokens; children: ReactNode }) {
+  return <View style={[styles.tooltip, tooltipLook(tokens)]}>{children}</View>;
 }
 
 /**
@@ -498,6 +582,7 @@ const ALIGN = StyleSheet.create({
 });
 
 const styles = StyleSheet.create({
+  number: { textAlign: "center", fontVariant: ["tabular-nums"] },
   anchor: { position: "relative", flexShrink: 0 },
   raised: { zIndex: 1 },
   button: {
@@ -511,7 +596,7 @@ const styles = StyleSheet.create({
   // A standalone button takes the floating controls' frame (float.ts) and the
   // table menu's rounded square, so the table's touch button keeps the corners
   // of the menu a pointer opens and of the frame a selection widens it into.
-  outlined: { width: FLOAT.control, height: FLOAT.control, borderWidth: 1, borderRadius: radiusV2.menu },
+  outlined: { width: FLOAT.control, height: FLOAT.control, borderRadius: radiusV2.menu },
   disabled: { opacity: 0.35 },
   tooltipSlot: {
     position: "absolute",

@@ -52,7 +52,100 @@ import { cardStrings } from "../../client/tasks/cards/strings";
 import { estimateTextWidth, hostChildren, measureHostTree, settleHostLayout, wrapLines, type Frame } from "./helpers/yoga-host-layout";
 import { resetActionWidths } from "../../client/tasks/cards/action-row";
 import { DetailActionBar, TaskDetailCards } from "../../client/tasks/cards/detail-cards";
+import { SidebarOverview } from "../../client/tasks/board/sidebar-overview";
 import { BOARD_STRINGS } from "../../client/tasks/board/strings";
+
+describe("sidebar overview", () => {
+  it.each(["zh", "en"] as const)("hides the labels in each row together when narrow or enlarged and restores them on resize (%s)", async (language) => {
+    const onOpen = vi.fn();
+    const counts = { needs_input: 0, running: 3, review: 1, done: 12, archived: 68 };
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(SidebarOverview, {
+        theme: THEME, language, compact: true, hideSubtasks: false, counts, onOpen,
+      }));
+    });
+    const host = (id: string) => renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === id);
+    const cell = (lane: string) => host("sidebar-overview-" + lane);
+    const labels = BOARD_STRINGS[language].lanes;
+    for (const [width, textScale, hidden] of [[360, 1, false], [180, 1, true], [270, 1.9, true], [270, 1, false]] as const) {
+      const frames = await settleHostLayout(() => host("sidebar-overview"), { width, textScale, wrapText: true });
+      for (const lane of ["needs_input", "running", "review", "done", "archived"] as const) {
+        const button = cell(lane);
+        const texts = button.findAll((node) => String(node.type) === "Text").flatMap((node) => node.children);
+        expect(texts).toEqual(hidden ? [String(counts[lane])] : [labels[lane], String(counts[lane])]);
+        expect(button.props.accessibilityLabel).toBe(labels[lane] + " " + counts[lane]);
+      }
+      if (hidden) {
+        const icon = frames.get(host("status-running"))!;
+        const button = frames.get(cell("running"))!;
+        expect(Math.abs(icon.left + icon.width / 2 - button.left - button.width / 2)).toBeLessThanOrEqual(1);
+        cell("running").props.onPress();
+        expect(onOpen).toHaveBeenCalledWith("running");
+      }
+    }
+  });
+
+  it("keeps both history actions on one line as counts grow or the archived lane is hidden", async () => {
+    const host = (id: string) => renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === id);
+    const onOpen = vi.fn();
+    for (const [width, archived, hidden] of [[230, 0, false], [230, 1234, true], [180, 0, true], [180, undefined, false]] as const) {
+      const element = React.createElement(SidebarOverview, {
+        theme: THEME, language: "en", compact: true, hideSubtasks: false, onOpen,
+        counts: { needs_input: 0, running: 3, review: 1, done: 1, archived },
+      });
+      await act(async () => {
+        if (renderer) renderer.update(element);
+        else renderer = TestRenderer.create(element);
+      });
+      const frames = await settleHostLayout(() => host("sidebar-overview"), { width, wrapText: true });
+      for (const lane of ["done", "archived"] as const) {
+        if (lane === "archived" && archived === undefined) continue;
+        const button = host("sidebar-overview-" + lane);
+        const icon = frames.get(host("status-" + lane))!;
+        const texts = button.findAll((node) => String(node.type) === "Text");
+        const count = frames.get(texts.at(-1)!)!;
+        const cell = frames.get(button)!;
+        expect(texts).toHaveLength(hidden ? 1 : 2);
+        expect(Math.abs(icon.top + icon.height / 2 - count.top - count.height / 2)).toBeLessThanOrEqual(1);
+        expect(icon.left).toBeGreaterThanOrEqual(cell.left);
+        expect(count.left + count.width).toBeLessThanOrEqual(cell.left + cell.width);
+        if (hidden) {
+          button.props.onPress();
+          expect(onOpen).toHaveBeenCalledWith(lane);
+        }
+      }
+    }
+  });
+
+  it.each([
+    ["zh", 180, 1],
+    ["en", 180, 1],
+    ["zh", 200, 1.5],
+    ["en", 200, 1.5],
+  ] as const)("keeps the header total and subtask icon switch on one line (%s, width=%i, scale=%f)", async (language, width, textScale) => {
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(SidebarOverview, {
+        theme: THEME, language, compact: false, hideSubtasks: true, hiddenSubtasks: 78,
+        counts: { needs_input: 1, running: 6, review: 76, done: 17, archived: 58 },
+        onOpen: vi.fn(), onToggle: vi.fn(),
+      }));
+    });
+    const host = (id: string) => renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === id);
+    const frames = await settleHostLayout(() => host("sidebar-overview"), { width, textScale, wrapText: true });
+    const card = frames.get(host("sidebar-overview"))!;
+    const total = frames.get(host("sidebar-overview-total"))!;
+    const toggle = frames.get(host("sidebar-overview-subtasks"))!;
+    const fill = frames.get(host("sidebar-overview-subtasks-fill"))!;
+    const archived = frames.get(host("sidebar-overview-archived"))!;
+    const totalCenter = total.top + total.height / 2;
+    const toggleCenter = toggle.top + toggle.height / 2;
+    expect(Math.abs(totalCenter - toggleCenter)).toBeLessThanOrEqual(2);
+    expect(toggle.left).toBeGreaterThanOrEqual(total.left + total.width);
+    expect(fill.left + fill.width).toBeCloseTo(archived.left + archived.width, 0);
+    expect(card.left + card.width - (fill.left + fill.width)).toBeCloseTo(13, 0);
+    expect(host("sidebar-overview-subtasks-count").children).toEqual(["78"]);
+  });
+});
 
 const NOW = Date.parse("2026-10-20T09:00:00.000Z");
 const THEME = {
@@ -211,6 +304,13 @@ const CASES: Case[] = [
   { name: "the widest CJK options beside Stop and Open", card: choice([WIDE_CJK[0], WIDE_CJK[1]]), props: { onOpen: () => {} }, wrap: true, expected: { zh: [...WIDE_CJK], en: [...WIDE_CJK] } },
   { name: "the widest Latin options beside Stop and Open", card: choice([WIDE_LATIN[0], WIDE_LATIN[1]]), props: { onOpen: () => {} }, wrap: true, expected: { zh: [...WIDE_LATIN], en: [...WIDE_LATIN] } },
   { name: "a running Stop beside Open tab", card: () => sample("sample-running"), props: { onOpen: () => {} }, expected: { zh: ["停止", "打开"], en: ["Stop", "Open"] } },
+  {
+    name: "a failed provider subagent with Mark read and Open parent",
+    card: () => ({ ...sample("sample-failed"), readable: true, subagent: { subtitle: null },
+      parent: { id: "parent", title: "Parent", missing: false, archived: false } }),
+    props: { onRead: () => {}, onOpen: () => {} },
+    expected: { zh: ["标为已读", "打开父任务"], en: ["Mark as read", "Open parent"] },
+  },
   { name: "a running Stop alone", card: () => sample("sample-running"), expected: { zh: ["停止"], en: ["Stop"] } },
 ];
 
@@ -316,6 +416,19 @@ describe("phone archive split under native layout", () => {
       await act(async () => { renderer = TestRenderer.create(phoneCard(card, language, { onArchive() {}, onOpen() {}, onUnread() {} })); });
       const frames = await settleHostLayout(row, { width, textScale });
       expect(overflows(frames, textScale)).toEqual([]);
+    },
+  );
+});
+
+describe("phone review card under native layout", () => {
+  it.each(WIDTHS.flatMap((width) => TEXT_SCALES.flatMap((scale) => (["zh", "en"] as const).flatMap((language) => ([false, true] as const).map((tree) => [width, scale, language, tree] as const)))))(
+    "fits Mark read, Archive and Open at %ipt, scale %f, %s, subtasks %s", async (width, textScale, language, tree) => {
+      const base = { ...sample("sample-unread"), readable: true };
+      const card = tree ? { ...base, children: sample("sample-running").children } : base;
+      await act(async () => { renderer = TestRenderer.create(phoneCard(card, language, { onRead() {}, onArchive() {}, onOpen() {} })); });
+      const frames = await settleHostLayout(row, { width, textScale });
+      expect(overflows(frames, textScale)).toEqual([]);
+      expect(actionButtons(row()).length).toBeGreaterThanOrEqual(3);
     },
   );
 });
@@ -755,7 +868,12 @@ describe("phone card action bar under native (Yoga) layout", () => {
       const undo = after.get(host(`task-title-undo-${card.id}`))!;
       expect(after.get(host("task-card-title"))!.width).toBeCloseTo(titleWidth, 0);
       expect(undo.left + undo.width).toBeCloseTo(width + 6, 0);
-      expect(after.has(host(`task-title-undo-fade-${card.id}`))).toBe(true);
+      const undoFade = host(`task-title-undo-fade-${card.id}`);
+      expect(after.has(undoFade)).toBe(true);
+      const undoFadeChildren = undoFade.children.filter((node): node is ReactTestInstance => typeof node !== "string");
+      expect(undoFadeChildren).toHaveLength(2);
+      const undoGradientStyle = Object.assign({}, ...[undoFadeChildren[0]!.props.style].flat(Infinity));
+      expect(undoGradientStyle.experimental_backgroundImage ?? undoGradientStyle.backgroundImage).toMatch(/^linear-gradient\(to right, rgba\(/);
       await act(async () => control.undoTitle(card.id));
     },
   );
@@ -1365,6 +1483,35 @@ describe("phone card action bar under native (Yoga) layout", () => {
           expect(textFrame.width * lines).toBeGreaterThanOrEqual(estimateTextWidth(text.children.join(""), fontSize) * textScale - 0.5);
           expect(textFrame.left + textFrame.width).toBeLessThanOrEqual(frame.left + frame.width + 0.5);
           expect(textFrame.top + textFrame.height).toBeLessThanOrEqual(frame.top + frame.height + 0.5);
+        }
+      }
+    },
+  );
+
+  it.each((["ios", "android"] as const).flatMap((os) => [300, 340, 500].flatMap((width) => [1, 1.35, 1.8].flatMap((scale) => (["zh", "en"] as const).map((language) => [os, width, scale, language] as const)))))(
+    "fits a review task's Mark read, Archive, Open and Close in the sheet bar on %s at %ipt, text scale %f, %s",
+    async (os, width, textScale, language) => {
+      (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
+      const card = { ...sample("sample-unread"), status: "failed" as const, readable: true };
+      const control = { pending: () => false, press() {} };
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(TasksTypographyScale, { factor: textScale, children: React.createElement(DetailActionBar, {
+          card, theme: THEME as never, language, strings: BOARD_STRINGS[language].sidebar,
+          sidebar: true, smallTablet: true, onOpen() {}, onClose() {}, markRead: control, archive: control,
+        }) }));
+      });
+      const bar = () => renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === "detail-action-bar");
+      const frames = await settleHostLayout(bar, { width, textScale });
+      const box = frames.get(bar())!;
+      const items = bar().findAll((node) => typeof node.type === "string" && node.props.accessibilityRole === "button");
+      expect(items.map((node) => node.props.testID)).toEqual(expect.arrayContaining(["detail-bar-read", "detail-bar-archive", "detail-bar-open", "detail-bar-close"]));
+      for (const item of items) {
+        const frame = frames.get(item)!;
+        expect(frame.left).toBeGreaterThanOrEqual(box.left - 0.5);
+        expect(frame.left + frame.width).toBeLessThanOrEqual(box.left + box.width + 0.5);
+        for (const text of labelsOf(item)) {
+          const textFrame = frames.get(text)!;
+          expect(textFrame.left + textFrame.width).toBeLessThanOrEqual(frame.left + frame.width + 0.5);
         }
       }
     },

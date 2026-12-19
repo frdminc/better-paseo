@@ -27,6 +27,8 @@ import { HOST_FONT, TaskText, TasksTypography } from "../typography";
 import { StatusIcon } from "../cards";
 import { taskTokens } from "../cards/tokens";
 import { LANE_STATUS } from "../model";
+import { useSidebarOverviewSupport } from "../board/sidebar-version";
+import { SidebarOverview } from "../board/sidebar-overview";
 import { sidebarCountParts, sidebarCountText } from "../board/navigation";
 import { BOARD_STRINGS } from "../board/strings";
 import { tasksBoardOpener } from "../board/enabled";
@@ -289,11 +291,11 @@ function ModuleResetRow({ module, strings, look, onRestore }: {
  * and the board options. Wide, board display options sit beside title
  * generation under the preview, so a switch and its effect share a screen.
  */
-export function TasksSettingsPanel({ look, theme, side, hostId }: { look: PageLook; theme: PluginTheme; side: boolean; hostId?: string }) {
+export function TasksSettingsPanel({ look, theme, side, hostId, layout }: { look: PageLook; theme: PluginTheme; side: boolean; hostId?: string; layout?: { compact?: boolean; platform?: string } }) {
   const { strings, language } = useStrings();
-  const form = useTasksForm();
+  const form = useTasksForm({ compact: layout?.compact ?? look.compact, platform: layout?.platform });
   const { settings, commit, titleLines, setTitleLines } = form;
-
+  const overviewSupported = useSidebarOverviewSupport();
   const switchSection = (
     <View style={styles.section}>
       <Group look={look}>
@@ -439,8 +441,35 @@ export function TasksSettingsPanel({ look, theme, side, hostId }: { look: PageLo
 
   const sidebar = (
     <Section title={strings.sidebarTitle} look={look}>
-      <SettingRow
+      {overviewSupported ? <SettingRow
+        first
+        stacked
+        title={strings.sidebarStyle}
+        description={strings.sidebarStyleHint}
+        control={
+          <Segmented
+            label={strings.sidebarStyle}
+            value={form.sidebarOverview ? "overview" : "classic"}
+            options={options(["overview", "classic"], strings.sidebarStyles)}
+            onChange={(next) => void form.setSidebarOverview(next === "overview")}
+            look={look}
+          />
+        }
+        look={look}
+        below={form.sidebarOverview ? (
+          <TasksTypography theme={theme}>
+            <View style={{ maxWidth: 390 }}>
+              <SidebarOverview theme={theme} language={language} compact={look.compact} hideSubtasks={values.board.hideSubtasks}
+                hiddenSubtasks={values.board.hideSubtasks ? 2 : 0}
+                counts={{ needs_input: 0, running: 2, review: 2, done: 16, archived: values.board.showArchived ? 65 : undefined }} />
+            </View>
+          </TasksTypography>
+        ) : null}
+      /> : null}
+      {!overviewSupported || !form.sidebarOverview ? <SettingRow
+        first={!overviewSupported}
         title={strings.sidebarCount}
+        description={strings.sidebarCountHint}
         control={
           <Segmented<SidebarCount>
             label={strings.sidebarCount}
@@ -451,7 +480,6 @@ export function TasksSettingsPanel({ look, theme, side, hostId }: { look: PageLo
           />
         }
         look={look}
-        first
         stacked
         below={
           <TasksTypography theme={theme}>
@@ -472,7 +500,7 @@ export function TasksSettingsPanel({ look, theme, side, hostId }: { look: PageLo
             </View>
           </TasksTypography>
         }
-      />
+      /> : null}
     </Section>
   );
 

@@ -1,6 +1,6 @@
 import { useHomeDirectory } from "./state/home-directory";
 import { UPDATE_INDICATOR_COLOR } from "./ui/update-indicator";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc } from "./debug/use-rpc";
 import { updateCheckRpc } from "../shared/update-check";
 import { hasAgentUpdate, type AgentUpdate } from "../shared/agent-updates";
 import { TimelineTranslationSettings } from "./translation/settings";
@@ -11,7 +11,7 @@ import { openTerminalRpc, updateCommand } from "../shared/open-terminal";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type ViewStyle } from "react-native";
 import { copyText, Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import { DETAILS_FONT_SIZE_DEFAULT, DETAILS_FONT_SIZE_MIN, DETAILS_FONT_SIZE_MAX, PASS_THROUGH_TOOLS_MAX_LENGTH, clampDetailsFontSize } from "../shared/preferences-settings";
+import { DETAILS_ZOOM_DEFAULT, DETAILS_ZOOM_MIN, DETAILS_ZOOM_MAX, DETAILS_ZOOM_STEP, PASS_THROUGH_TOOLS_MAX_LENGTH, clampDetailsZoom } from "../shared/preferences-settings";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { codeSurface, itemRootFont } from "./components/host-font-escape";
 import { radiusV2, space, buildThemeTokens, inlineCodeColor, type ExtendedThemeTokens } from "./components/theme-tokens";
@@ -47,6 +47,7 @@ import {
   NATIVE_MONO_CHOICES,
   TYPE,
   readHostTypography,
+  needsHostAppearance,
 } from "./ui/tokens/typography";
 import { usePreferenceSettings } from "./state/preference-sync-slot";
 import { useCopy } from "./ui/use-copy";
@@ -390,23 +391,22 @@ function BlockSizeControl({ value, look }: { value: number; look: PageLook }) {
   );
 }
 
-/** Native details have one absolute reading size, independent of timeline fonts. */
 function DetailsSizeControl({ value, look }: { value: number; look: PageLook }) {
   const { tokens, t } = look;
-  const set = (next: number) => updateEnhancerPreferences({ detailsFontSize: clampDetailsFontSize(next) });
+  const set = (next: number) => updateEnhancerPreferences({ detailsZoomPercent: clampDetailsZoom(next) });
   return (
     <View style={styles.controlLine}>
       <View style={styles.stepper}>
         <PlainButton label="−" accessibilityLabel={t.detailsSizeSmaller}
-          disabled={value <= DETAILS_FONT_SIZE_MIN} onPress={() => set(value - 1)} look={look} square />
+          disabled={value <= DETAILS_ZOOM_MIN} onPress={() => set(value - DETAILS_ZOOM_STEP)} look={look} square />
         <Text accessibilityLabel={t.detailsSizeValue(value)}
           style={[styles.stepperValue, settingsTextStyle(tokens, -1), { color: tokens.foreground, fontFamily: tokens.fontMono }]}>
-          {`${value}px`}
+          {`${value}%`}
         </Text>
         <PlainButton label="+" accessibilityLabel={t.detailsSizeLarger}
-          disabled={value >= DETAILS_FONT_SIZE_MAX} onPress={() => set(value + 1)} look={look} square />
+          disabled={value >= DETAILS_ZOOM_MAX} onPress={() => set(value + DETAILS_ZOOM_STEP)} look={look} square />
       </View>
-      <PlainButton label={t.detailsSizeReset} onPress={() => set(DETAILS_FONT_SIZE_DEFAULT)} look={look} />
+      <PlainButton label={t.detailsSizeReset} onPress={() => set(DETAILS_ZOOM_DEFAULT)} look={look} />
     </View>
   );
 }
@@ -696,6 +696,7 @@ function AgentVersionRow({ entry, look }: { entry: AgentUpdate; look: PageLook }
   const executable = entry.server ? t.agentOpenCodeServer : entry.executable ? tildePath(entry.executable, home) : t.agentUnknownExecutable;
   let source = t.agentLatestSource;
   if (entry.releaseSource === "antigravity") source = t.agentAntigravitySource;
+  if (entry.releaseSource === "claude") source = t.agentClaudeSource;
   if (entry.releasePackage) source = entry.status === "reference" ? t.agentReferencePackage(entry.releasePackage) : t.agentLatestPackage(entry.releasePackage);
   return <View testID={`agent-version-${entry.provider}`} style={{ borderTopWidth: 1, borderTopColor: tokens.v2.border }}>
     <Pressable
@@ -709,7 +710,7 @@ function AgentVersionRow({ entry, look }: { entry: AgentUpdate; look: PageLook }
       style={({ pressed }) => [styles.agentSummary, { paddingVertical: compact ? 11 : 14, backgroundColor: pressed ? tokens.v2.surface2 : "transparent" }]}
     >
       <View accessible={false} style={styles.agentLogo}>
-        <ProviderLogo provider={entry.provider} size={compact ? 24 : 26} color={brand.monochrome ? tokens.foreground : undefined} />
+        <ProviderLogo byId provider={entry.provider} size={compact ? 24 : 26} color={brand.monochrome ? tokens.foreground : undefined} />
       </View>
       <View style={styles.agentIdentity}>
         <View style={styles.agentNameLine}>
@@ -771,7 +772,7 @@ function AgentVersionSection({ look, agents, host }: { look: PageLook; agents: R
   </View>;
 }
 
-function VersionSection({ look, language, version, autoUpdateCheck, native, agents, host, knownUpdate }: { look: PageLook; language: "en" | "zh"; version: ReturnType<typeof useVersionCheck>; autoUpdateCheck: boolean; native: boolean; agents: ReturnType<typeof useAgentUpdates>; host: PluginSurfaceProps["host"]; knownUpdate: boolean }) {
+function VersionSection({ look, language, version, performanceLog, autoUpdateCheck, native, agents, host, knownUpdate }: { look: PageLook; language: "en" | "zh"; version: ReturnType<typeof useVersionCheck>; performanceLog: boolean; autoUpdateCheck: boolean; native: boolean; agents: ReturnType<typeof useAgentUpdates>; host: PluginSurfaceProps["host"]; knownUpdate: boolean }) {
   const { state, run } = version;
   const { copied, copy } = useCopy();
   const openTerminal = useRpc(openTerminalRpc);
@@ -800,6 +801,8 @@ function VersionSection({ look, language, version, autoUpdateCheck, native, agen
       control={<Toggle value={autoUpdateCheck} onChange={(autoUpdateCheck) => updateEnhancerPreferences({ autoUpdateCheck })} label={t.versionAutoCheck} look={look} />} />
     <SettingRow title={t.versionInfo} description={description} look={look}
       control={<PlainButton label={state.state === "checking" || state.state === "starting" ? t.versionChecking : t.versionCheck} updateBadge={updateAvailable} disabled={state.state === "checking" || state.state === "starting"} loading={state.state === "checking" || state.state === "starting"} onPress={() => { void run(); }} look={look} />} />
+    <SettingRow title={t.performanceLog} description={t.performanceLogDescription} look={look}
+      control={<Toggle value={performanceLog} onChange={(performanceLog) => updateEnhancerPreferences({ performanceLog })} label={t.performanceLog} look={look} />} />
   </Section>
   {(updateAvailable || orderUnknown) && state.state === "done" ? <Section title={orderUnknown ? t.versionMarketCommand : t.versionUpdateCommand} look={look}>
       <View style={{ paddingHorizontal: space.lg, paddingVertical: look.compact ? 11 : 14, gap: space.sm }}>
@@ -862,7 +865,7 @@ export function BetterPaseoSettingsPage({ theme, layout, host }: PluginSurfacePr
   const compact = layout?.compact ?? native;
   const hostTypography = useMemo(() => readHostTypography(theme) !== null, [theme]);
   // Content size follows Paseo's Appearance settings on native as well as web.
-  const appearance = useHostAppearance(!hostTypography, theme);
+  const appearance = useHostAppearance(needsHostAppearance(theme, platform), theme);
   const tokens = useMemo(
     () => {
       ensureEmbeddedFonts(preferences, platform);
@@ -1178,20 +1181,7 @@ export function BetterPaseoSettingsPage({ theme, layout, host }: PluginSurfacePr
 
       <Section title={t.sectionMessages} look={look} hidden={!chat}>
         <SettingRow
-          title={t.bubbleTitle}
-          description={t.bubbleDescription}
-          control={
-            <Toggle
-              value={preferences.enhancedUserBubble}
-              onChange={(enhancedUserBubble) => updateEnhancerPreferences({ enhancedUserBubble })}
-              label={t.bubbleTitle}
-              look={look}
-            />
-          }
-          look={look}
           first
-        />
-        <SettingRow
           title={t.markdownTitle}
           description={<SettingsTips items={t.markdownTips} look={look} />}
           control={
@@ -1318,7 +1308,38 @@ export function BetterPaseoSettingsPage({ theme, layout, host }: PluginSurfacePr
           stacked
           disabled={!preferences.assistantMarkdown}
         />
-        {native ? null : (
+        <SettingRow
+          title={t.replyFooterTitle}
+          description={t.replyFooterDescription}
+          control={
+            <Toggle
+              value={preferences.showReplyFooter}
+              onChange={(showReplyFooter) => updateEnhancerPreferences({ showReplyFooter })}
+              label={t.replyFooterTitle}
+              look={look}
+              disabled={!preferences.assistantMarkdown}
+            />
+          }
+          look={look}
+          disabled={!preferences.assistantMarkdown}
+        />
+        {native ? (
+          <SettingRow
+            title={t.tableTextTitle}
+            description={t.tableTextDescription}
+            control={
+              <Toggle
+                value={preferences.tableTextSelection}
+                onChange={(tableTextSelection) => updateEnhancerPreferences({ tableTextSelection })}
+                label={t.tableTextTitle}
+                look={look}
+                disabled={!preferences.assistantMarkdown}
+              />
+            }
+            look={look}
+            disabled={!preferences.assistantMarkdown}
+          />
+        ) : (
           <SettingRow
             title={t.selectionTitle}
             description={t.selectionDescription}
@@ -1365,8 +1386,8 @@ export function BetterPaseoSettingsPage({ theme, layout, host }: PluginSurfacePr
         />
         <SettingRow
           title={t.detailsSizeTitle}
-          description={t.detailsSizeDescription(DETAILS_FONT_SIZE_MIN, DETAILS_FONT_SIZE_MAX, DETAILS_FONT_SIZE_DEFAULT)}
-          control={<DetailsSizeControl value={preferences.detailsFontSize} look={look} />}
+          description={t.detailsSizeDescription(DETAILS_ZOOM_MIN, DETAILS_ZOOM_MAX, DETAILS_ZOOM_DEFAULT)}
+          control={<DetailsSizeControl value={preferences.detailsZoomPercent} look={look} />}
           look={look}
           stacked
         />
@@ -1404,20 +1425,6 @@ export function BetterPaseoSettingsPage({ theme, layout, host }: PluginSurfacePr
               value={preferences.previewLineNumbers}
               onChange={(previewLineNumbers) => updateEnhancerPreferences({ previewLineNumbers })}
               label={t.previewLineNumbersTitle}
-              look={look}
-            />
-          }
-          look={look}
-          disabled={!previews}
-        />
-        <SettingRow
-          title={t.previewStripesTitle}
-          description={t.previewStripesDescription}
-          control={
-            <Toggle
-              value={preferences.previewStripes}
-              onChange={(previewStripes) => updateEnhancerPreferences({ previewStripes })}
-              label={t.previewStripesTitle}
               look={look}
             />
           }
@@ -1484,9 +1491,9 @@ export function BetterPaseoSettingsPage({ theme, layout, host }: PluginSurfacePr
 
       {tab === "display" && translationTarget ? <TimelineTranslationSettings look={look} /> : null}
       {tab === "version" ? (
-        <VersionSection key={host.id} look={look} language={resolveLanguage(preferences.language)} version={version} autoUpdateCheck={preferences.autoUpdateCheck} native={native} agents={agents} host={host} knownUpdate={knownUpdate} />
+        <VersionSection key={host.id} look={look} language={resolveLanguage(preferences.language)} version={version} performanceLog={preferences.performanceLog} autoUpdateCheck={preferences.autoUpdateCheck} native={native} agents={agents} host={host} knownUpdate={knownUpdate} />
       ) : tab === "tasks" ? (
-        <TasksSettingsPanel look={look} theme={theme} side={side} hostId={host?.id} />
+        <TasksSettingsPanel look={look} theme={theme} side={side} hostId={host?.id} layout={{ compact, platform }} />
       ) : side ? (
         <View style={styles.columns}>
           <View style={styles.optionsColumn}>

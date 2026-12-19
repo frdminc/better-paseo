@@ -1,19 +1,21 @@
-import React, { useState } from "react";
+import React, { useContext, useMemo, useState } from "react";
 import { Pressable, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
+import { replyImagePaths } from "../../components/markdown/render/local-path";
 import { MarkdownView } from "../../components/markdown/markdown-view";
 import { useSelectionActions } from "../../components/selection-actions";
 import { SelectionTranslationScope } from "../../translation/ui";
-import { InlineTranslation, InlineTranslateButton, InlineTranslationNotice, type InlineTranslationState } from "../../translation/inline";
+import { InlineTranslation, InlineTranslateButton, InlineTranslationNotice, inlineTranslationStreaming, inlineTranslationText, type InlineTranslationState } from "../../translation/inline";
 import { variantMetrics } from "../../components/markdown/render/styles";
 import { useThemeTokens } from "../../components/theme-tokens";
 import { useEnhancerPreferences } from "../../preferences";
 import { useCodexProvider } from "../../state/provider-family";
 import { HoverPreviewContext } from "../../ui/hover-preview";
+import { PathContext } from "../../ui/path-context";
 import { useCopy } from "../../ui/use-copy";
 import { useHover } from "../../ui/use-hover";
-import { HoverControl } from "../hover-control";
+import { HoverControl, inlineTextStyle } from "../hover-control";
 import { hoverFill } from "../hover-fill";
 import type { QuestionContext } from "../data/question-context";
 import type { TasksLanguage } from "../i18n";
@@ -40,6 +42,11 @@ type NoteProps = {
   compact?: boolean;
   translationAgentId?: string;
   provider?: string;
+  /** The question is another host's task's: its paths and custom providers are that machine's, not this one's. */
+  foreign?: boolean;
+  remoteHostId?: string;
+  agentId: string;
+  cwd?: string;
 };
 
 export function QuestionContextNote(props: NoteProps) {
@@ -63,7 +70,7 @@ function NoteError(props: NoteProps) {
   return <View testID="task-question-note-error" style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 28 }}>
     <Icon name="MessageSquareText" size={14} color={colors.foregroundMuted} />
     <Text style={meta}>{words.contextError}</Text>
-    <HoverControl base={colors.surface0} foreground={colors.foreground} {...tipProps(words.contextRetry)} accessibilityRole="button" onPress={props.read.retry} hitSlop={6} testID="task-question-note-retry" style={{ borderRadius: 6 }}>
+    <HoverControl base={colors.surface0} foreground={colors.foreground} {...tipProps(words.contextRetry)} accessibilityRole="button" onPress={props.read.retry} hitSlop={6} testID="task-question-note-retry" style={inlineTextStyle}>
       <Text style={[meta, { color: colors.accent, fontWeight: "600" }]}>{words.contextRetry}</Text>
     </HoverControl>
   </View>;
@@ -74,7 +81,20 @@ function NoteBody(props: NoteProps & { ready: Extract<QuestionContext, { state: 
   const { ready } = props;
   const [expanded, setExpanded] = useState(false);
   const preferences = useEnhancerPreferences();
-  const codex = useCodexProvider(props.provider);
+  const codex = useCodexProvider(props.provider, !props.foreign);
+  const outerPaths = useContext(PathContext);
+  const at = ready?.timestamp ? Date.parse(ready.timestamp) : NaN;
+  const paths = useMemo(() => {
+    const imageBatch = replyImagePaths(ready?.text ?? "", codex);
+    const replyMeta = imageBatch.length
+      ? { cwd: props.cwd ?? outerPaths.cwd, agentId: props.agentId, imageBatch, imageReplyAt: Number.isFinite(at) ? at : undefined }
+      : null;
+    if (!props.foreign) return replyMeta ? { ...outerPaths, ...replyMeta } : outerPaths;
+    // The details give their own directory; the standalone dialog gives the one taken when it opened.
+    const located = props.cwd && outerPaths.cwd === undefined ? { ...outerPaths, cwd: props.cwd } : outerPaths;
+    const remoteHostId = props.remoteHostId ?? outerPaths.remoteHostId;
+    return { ...located, ...replyMeta, reveal: undefined, foreign: true, remoteHostId };
+  }, [props.foreign, props.remoteHostId, props.cwd, props.agentId, outerPaths, ready?.text, codex, at]);
   const prose = useThemeTokens(props.theme, preferences);
   useSelectionActions(prose, !!props.translationAgentId && preferences.selectionActions);
   const adjustment = useTasksFontAdjustment();
@@ -87,8 +107,9 @@ function NoteBody(props: NoteProps & { ready: Extract<QuestionContext, { state: 
   const box = { borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, backgroundColor: colors.surface1 };
   const font = Math.round(prose.typography.content.size * 0.9 * adjustment);
   const line = variantMetrics(preferences.markdownVariant, font, props.compact === true).bodyLineHeight;
-  const text = props.translation?.active && props.translation.view?.status === "done" ? props.translation.view.result.translation : ready?.text;
-  const at = ready?.timestamp ? Date.parse(ready.timestamp) : NaN;
+  const text = inlineTranslationText(props.translation) ?? ready?.text;
+  const translationStreaming = inlineTranslationStreaming(props.translation);
+  const noteImagePaths = useMemo(() => (text ? replyImagePaths(text, codex) : undefined), [text, codex]);
   return <View testID="task-question-note" style={{ gap: 8 }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 28 }}>
       <Icon name="MessageSquareText" size={14} color={colors.foregroundMuted} />
@@ -111,8 +132,8 @@ function NoteBody(props: NoteProps & { ready: Extract<QuestionContext, { state: 
         expanded={expanded} fadeColor={colors.surface1} touch={props.compact} onToggle={() => setExpanded((open) => !open)}>
         <HoverPreviewContext.Provider value>
           {props.translationAgentId ? <SelectionTranslationScope agentId={props.translationAgentId} kind="assistant_message" streaming={false}>
-            <MarkdownView text={text!} codexDirectives={codex} tokens={prose} variant={preferences.markdownVariant} compact={props.compact === true} size={font} />
-          </SelectionTranslationScope> : <MarkdownView text={text!} codexDirectives={codex} tokens={prose} variant={preferences.markdownVariant} compact={props.compact === true} size={font} />}
+            <PathContext.Provider value={paths}><MarkdownView text={text!} codexDirectives={codex} assistantReply streaming={translationStreaming} tokens={prose} variant={preferences.markdownVariant} compact={props.compact === true} size={font} imagePaths={noteImagePaths} /></PathContext.Provider>
+          </SelectionTranslationScope> : <PathContext.Provider value={paths}><MarkdownView text={text!} codexDirectives={codex} assistantReply streaming={translationStreaming} tokens={prose} variant={preferences.markdownVariant} compact={props.compact === true} size={font} imagePaths={noteImagePaths} /></PathContext.Provider>}
         </HoverPreviewContext.Provider>
       </FoldedText>
     </View> : <View testID="task-question-note-loading" accessible accessibilityRole="progressbar" accessibilityLabel={words.contextLoading} style={box}>

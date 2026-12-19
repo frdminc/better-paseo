@@ -9,6 +9,19 @@ function disk(initial: string | null = null) {
 }
 
 describe("device Tasks preferences", () => {
+  it("keeps the legacy count readable when the sidebar overview is enabled", async () => {
+    const storage = disk(JSON.stringify({ ...defaults, sidebarCount: "input-only" }));
+    const store = createDeviceTasksStore(storage);
+    store.load(defaults);
+    expect(store.snapshot().values?.sidebarOverview).toBeUndefined();
+    await store.update({ sidebarOverview: true });
+    const restarted = createDeviceTasksStore(storage);
+    restarted.load(defaults);
+    expect(restarted.snapshot().values).toMatchObject({ sidebarCount: "input-only", sidebarOverview: true });
+    await restarted.update({ sidebarOverview: false });
+    expect(restarted.snapshot().values?.sidebarCount).toBe("input-only");
+  });
+
   it("migrates the host fields once, persists them, and ignores subsequent host changes", async () => {
     const storage = disk();
     const store = createDeviceTasksStore(storage);
@@ -142,4 +155,16 @@ describe("device Tasks preferences", () => {
     expect(storage.write).toHaveBeenCalledTimes(1);
   });
 
+  it("clears a per-device sidebarCount override via restore(null) so layout defaults apply again", async () => {
+    const storage = disk(JSON.stringify({ ...defaults, sidebarCount: "all" }));
+    const store = createDeviceTasksStore(storage);
+    store.load(defaults);
+    expect(store.snapshot().values?.sidebarCount).toBe("all");
+    await store.restore({ ...defaults, sidebarCount: null }, ["sidebarCount"]);
+    expect(store.snapshot().values?.sidebarCount).toBeNull();
+    // Reloading from persisted JSON treats null as unset so the layout default takes over.
+    const reloaded = createDeviceTasksStore(storage);
+    reloaded.load(defaults);
+    expect(reloaded.snapshot().values?.sidebarCount).toBeUndefined();
+  });
 });

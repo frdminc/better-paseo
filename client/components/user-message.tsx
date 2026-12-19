@@ -15,6 +15,14 @@ import { selectionSurface } from "./selection-actions";
 import { surfaceProps } from "./view-props";
 import { bindSelectionScopeElement, selectionScopeDataSet, SelectionTranslationContext } from "../translation/selection";
 import { selectionColorProps } from "./text-selection";
+import { FoldedText } from "../tasks/cards/folded-text";
+import { resolveLanguage } from "../i18n/settings-strings";
+import { useEnhancerPreferences } from "../preferences";
+import { useDisclosure } from "../state/disclosure-store";
+import { parseBridgePrompt } from "./bridge-prompt";
+import { renderPromptImages } from "./prompt-images";
+import { PathProvider } from "../ui/path-text";
+import { BridgeNote } from "./bridge-note";
 
 export interface TurnUsage {
   inputTokens?: number;
@@ -25,6 +33,7 @@ export interface TurnUsage {
 }
 
 interface UserMessageProps {
+  agentId?: string;
   text: string;
   timestamp?: Date;
   /** Pasted or attached images, as anything `<Image>` accepts. */
@@ -45,6 +54,8 @@ interface UserMessageProps {
   compact?: boolean;
   /** Controls drawn just before Copy, as the host draws its rewind menu there. */
   actions?: React.ReactNode;
+  /** Stable key in the disclosure store so a prompt keeps its fold choice across remounts. */
+  foldKey?: string;
 }
 
 /**
@@ -77,6 +88,7 @@ const IS_WEB = Platform.OS === "web";
  * in place, below that line.
  */
 export function UserMessage({
+  agentId,
   text,
   timestamp,
   images,
@@ -86,12 +98,31 @@ export function UserMessage({
   footer,
   compact = false,
   actions,
+  foldKey,
 }: UserMessageProps) {
   // The shared copy path: the icon turns into a check for 1.2 s, a failure
   // is a toast, and the timer is cleared on unmount.
   const { copied, copy } = useCopy();
   const handleCopy = useCallback(() => void copy(text, { label: "Copy prompt" }), [copy, text]);
   const capabilities = useInputCapabilities(compact);
+  const { language } = useEnhancerPreferences();
+  const [localExpanded, setLocalExpanded] = useState(false);
+  const [storedExpanded, setStoredExpanded] = useDisclosure(foldKey ?? UNSTORED_FOLD_KEY, false);
+  const expanded = foldKey ? storedExpanded : localExpanded;
+  const toggleExpanded = useCallback(() => {
+    if (foldKey) setStoredExpanded(!storedExpanded);
+    else setLocalExpanded((open) => !open);
+  }, [foldKey, setStoredExpanded, storedExpanded]);
+  // The Feishu bridge's rules and context fold to one row; Copy still takes the whole message.
+  const bridge = useMemo(() => parseBridgePrompt(text), [text]);
+  const [localBridge, setLocalBridge] = useState(false);
+  const [storedBridge, setStoredBridge] = useDisclosure(foldKey ? `${foldKey}:bridge` : UNSTORED_FOLD_KEY, false);
+  const bridgeOpen = foldKey ? storedBridge : localBridge;
+  const toggleBridge = useCallback(() => {
+    if (foldKey) setStoredBridge(!storedBridge);
+    else setLocalBridge((open) => !open);
+  }, [foldKey, setStoredBridge, storedBridge]);
+  const shown = bridge ? bridge.own : text;
   const scope = useContext(SelectionTranslationContext);
   const scopeData = Platform.OS === "web" ? selectionScopeDataSet(scope) : null;
   const bindScope = useCallback((node: Text | null) => {
@@ -100,8 +131,14 @@ export function UserMessage({
     return () => bindSelectionScopeElement(node, null);
   }, [scope]);
 
+  const size = tokens.typography.content.size;
+  const lineHeight = Math.round(size * 1.4);
+  const foldTokens = useMemo(
+    () => ({ foreground: tokens.userText, foregroundMuted: tokens.userTextMuted }),
+    [tokens.userText, tokens.userTextMuted],
+  );
+
   const styles = useMemo(() => {
-    const size = tokens.typography.content.size;
     return StyleSheet.create({
       column: {
         alignSelf: "flex-end",
@@ -120,10 +157,12 @@ export function UserMessage({
       text: {
         fontFamily: tokens.fontUi,
         fontSize: size,
-        lineHeight: Math.round(size * 1.4),
+        lineHeight,
         color: tokens.userText,
         ...(IS_WEB ? { overflowWrap: "anywhere" } : null),
       },
+      bridgeAbove: { marginBottom: space.sm },
+      bridgeBelow: { marginTop: space.sm },
       imageRow: {
         marginTop: space.sm,
         gap: space.sm,
@@ -165,6 +204,17 @@ export function UserMessage({
   }, [tokens, compact]);
 
   const Column = IS_WEB ? View : Pressable;
+  const renderBody = (body: string) => (
+    <Text ref={scopeData ? bindScope : undefined} selectable {...selectionColorProps()} {...contentTextProps()} {...(scopeData ? surfaceProps(selectionSurface, { dataSet: scopeData } as never) : {})} style={[styles.text, contentTextStyle()]}>
+      {body}
+    </Text>
+  );
+  const bridgeNote = bridge ? (
+    <View style={bridge.kind === "handoff" ? (shown ? styles.bridgeAbove : null) : (shown ? styles.bridgeBelow : null)}>
+      <BridgeNote prompt={bridge} language={resolveLanguage(language)} expanded={bridgeOpen} onToggle={toggleBridge}
+        color={tokens.userTextMuted} pressedFill={tokens.v2.surface2} fontFamily={tokens.fontUi} size={size} touch={capabilities.touch} />
+    </View>
+  ) : null;
 
   return (
     <Column
@@ -173,9 +223,24 @@ export function UserMessage({
       style={styles.column}
     >
       <View style={styles.bubble}>
-        <Text ref={scopeData ? bindScope : undefined} selectable {...selectionColorProps()} {...contentTextProps()} {...(scopeData ? surfaceProps(selectionSurface, { dataSet: scopeData } as never) : {})} style={[styles.text, contentTextStyle()]}>
-          {text}
-        </Text>
+        {bridge?.kind === "handoff" ? bridgeNote : null}
+        {!bridge || shown ? <FoldedText
+          id="prompt-body"
+          language={resolveLanguage(language)}
+          tokens={foldTokens}
+          line={lineHeight}
+          limit={PROMPT_FOLD_LINES}
+          expanded={expanded}
+          fadeColor={tokens.userSurface}
+          touch={capabilities.touch}
+          animate={false}
+          onToggle={toggleExpanded}
+        >
+          {agentId && shown.includes("Uploaded file:") ? (
+            <PathProvider agentId={agentId}>{renderPromptImages(shown, tokens, renderBody)}</PathProvider>
+          ) : renderBody(shown)}
+        </FoldedText> : null}
+        {bridge && bridge.kind !== "handoff" ? bridgeNote : null}
         {images?.length ? (
           <View style={styles.imageRow}>
             {images.map((uri) => (
@@ -218,6 +283,9 @@ export function UserMessage({
 
 /** Desktop bubble width (S7 §3.5): wide enough for a paragraph, never the whole column. */
 const BUBBLE_MAX_DESKTOP = 560;
+/** Long prompts fold past ten lines (~210pt at default content size), matching the Tasks prompt fold. */
+const PROMPT_FOLD_LINES = 10;
+const UNSTORED_FOLD_KEY = "__prompt_fold_local__";
 /** The line under the bubble, and its 24pt Copy. */
 const TRAILING_HEIGHT = 24;
 const COPY_ICON = 14;

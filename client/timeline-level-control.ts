@@ -2,31 +2,26 @@
  * General → Agent steps, one tap from the chat: a composer pill that shows
  * the current level and switches it, and `/bp-timeline` as the fallback.
  *
- * Paseo hangs a composer pill on one agent, and tells a plugin neither which
- * agent is open nor when one opens. So the pills go up ahead of time
- * (`watchAgentPills`): one for each of the daemon's most recently updated
- * agents, and one for any agent the daemon reports a change for later, such
- * as a new one. A pill only shows in its own agent's composer, so a chat
- * opened at the standard level, where this plugin may draw no row for
- * minutes, has its pill from the start. An agent outside that list (an older
- * one nobody has touched since) still gets its pill from the first timeline
- * row this plugin draws for it (`useTimelineLevelPill`), or from
- * `/bp-timeline`. A pill stays for the session.
- *
+ * Paseo 0.20 mounts the pill for each visible chat. Older clients only accept
+ * per-agent buttons: web seeds them from a one-shot list of recent agents,
+ * and timeline rows or the slash command request the rest on demand (#94).
  * The level is the shared preference, so every pill, the settings page and
  * the other clients follow one switch; the transformers re-register on it
  * (`followPreference`).
  */
-import { createElement, useEffect } from "react";
+import { createElement, useEffect, useSyncExternalStore, type ComponentType } from "react";
+import { Platform } from "react-native";
 import type { PaseoApi, PaseoAgentListOptions } from "@getpaseo/client";
 import type {
   PluginButton,
   PluginButtonRegistration,
   PluginClientContext,
   PluginClientSlashCommandContribution,
+  PluginPopoverProps,
 } from "@getpaseo/plugin/client";
 import { useAgent } from "@getpaseo/plugin/client";
-import { useToast, type ToastApi } from "@getpaseo/plugin/client/ui";
+import * as ui from "@getpaseo/plugin/client/ui";
+import { followPreference } from "./state/follow-preference";
 import {
   getEnhancerPreferences,
   subscribeEnhancerPreferences,
@@ -85,14 +80,21 @@ export function parseTimelineLevelArgument(args: string, current: TimelineLevel)
   return match ?? null;
 }
 
-// The menu and the slash command run outside React, so they borrow the toast of a mounted plugin row.
-let rowToast: ToastApi | null = null;
+// The slash command borrows the host toast from the pill (a timeline row on older clients).
+let levelToast: ui.ToastApi | null = null;
+
+function useLevelToast() {
+  const toast = ui.useToast();
+  useEffect(() => {
+    levelToast = toast;
+  }, [toast]);
+}
 
 /** Sets the level and says so: the rows on screen may not change, so the toast is the confirmation. */
 function switchLevel(level: TimelineLevel): void {
   if (getEnhancerPreferences().timelineLevel !== level) updateEnhancerPreferences({ timelineLevel: level });
   const text = timelineLevelStrings(getEnhancerPreferences());
-  rowToast?.show(text.switched.replace("{level}", text.levels[level]));
+  levelToast?.show(text.switched.replace("{level}", text.levels[level]));
 }
 
 /** Each level has an icon that reflects its content. */
@@ -154,9 +156,9 @@ export function createTimelineLevelControl(client: Pick<PluginClientContext, "ad
   };
 }
 
-let active: TimelineLevelControl | null = null;
+let legacyControl: TimelineLevelControl | null = null;
 
-export function timelineLevelSlashCommand(control: TimelineLevelControl): PluginClientSlashCommandContribution {
+export function timelineLevelSlashCommand(control?: TimelineLevelControl): PluginClientSlashCommandContribution {
   const text = timelineLevelStrings(getEnhancerPreferences());
   return {
     name: "bp-timeline",
@@ -165,9 +167,9 @@ export function timelineLevelSlashCommand(control: TimelineLevelControl): Plugin
     context: "agent",
     onSubmit(context) {
       const level = parseTimelineLevelArgument(context.args, getEnhancerPreferences().timelineLevel);
-      control.request(context.agent.id, context.agent.workspaceId);
+      control?.request(context.agent.id, context.agent.workspaceId);
       if (!level) {
-        rowToast?.error(`/bp-timeline ${timelineLevelStrings(getEnhancerPreferences()).hint}`);
+        levelToast?.error(`/bp-timeline ${timelineLevelStrings(getEnhancerPreferences()).hint}`);
         return;
       }
       switchLevel(level);
@@ -182,7 +184,6 @@ const AGENT_PILL_LIST: PaseoAgentListOptions = {
   filter: { includeBackground: true },
   sort: [{ key: "updated_at", direction: "desc" }],
   page: { limit: AGENT_PILL_PAGE },
-  subscribe: {},
 };
 
 /** What `paseo.agents.list` throws on a host without background workspaces. */
@@ -191,82 +192,111 @@ const BACKGROUND_WORKSPACES_GATE = "Update the host to use background workspaces
 type ListedAgent = { id: string; workspaceId?: string | null };
 
 /**
- * Gives the daemon's recent agents their pills before their chats open, and
- * every agent the daemon reports a change for after that (a new agent comes
- * in as one). Pills stay when an agent leaves the list. A failed list leaves
- * the timeline rows and the slash command to ask. Returns the cleanup.
+ * Gives the daemon's recent agents their pills before their chats open.
+ *
+ * Uses a one-shot list instead of a persistent subscription so idle clients
+ * do not receive a duplicate `agent_update` copy for every agent change on
+ * the host (#94). New or older agents still receive their pill from the
+ * first timeline row this plugin draws (`legacyPillRequest`) or from
+ * `/bp-timeline`. A failed list leaves those paths to ask. Returns the cleanup.
  */
 export function watchAgentPills(paseo: Pick<PaseoApi, "agents"> | undefined, control: TimelineLevelControl): () => void {
   if (typeof paseo?.agents?.list !== "function") return () => {};
   let stopped = false;
-  let release: (() => void) | null = null;
   const take = (agent: ListedAgent) => {
     if (!stopped && agent.workspaceId) control.request(agent.id, agent.workspaceId);
   };
-  const open = async (options: PaseoAgentListOptions) => {
-    const result = await paseo.agents.list({ ...options, subscribe: {} });
-    const subscription = result.subscription;
-    if (stopped) {
-      await subscription?.release();
-      return;
-    }
+  const seed = async (options: PaseoAgentListOptions) => {
+    const { subscribe: _subscribe, ...query } = options;
+    const result = await paseo.agents.list(query);
+    if (stopped) return;
     for (const entry of result.entries) take(entry.agent);
-    // A reconnect brings a fresh first page; a change brings one agent.
-    const unobserve = subscription?.subscribe({
-      snapshot: (snapshot) => { for (const entry of snapshot.entries) take(entry.agent); },
-      update: (message) => {
-        if (message.type === "agent_update" && message.payload.kind === "upsert") take(message.payload.agent);
-      },
-      error: () => {},
-    });
-    release = () => {
-      unobserve?.();
-      subscription?.release().catch(() => {});
-    };
   };
   const failed = (caught: unknown) => {
     if (!stopped) console.warn("[better-paseo] agent steps pills wait for timeline rows", caught);
   };
-  open(AGENT_PILL_LIST).catch((caught: unknown) => {
+  seed(AGENT_PILL_LIST).catch((caught: unknown) => {
     if (stopped) return;
     if ((caught instanceof Error ? caught.message : String(caught)) !== BACKGROUND_WORKSPACES_GATE) return failed(caught);
     // An older host: the same list without background workspaces.
-    return open({ ...AGENT_PILL_LIST, filter: {} }).catch(failed);
+    return seed({ ...AGENT_PILL_LIST, filter: {} }).catch(failed);
   });
   return () => {
     stopped = true;
-    release?.();
-    release = null;
   };
 }
 
+// These parts of the Paseo 0.20 API are missing from the build SDK.
+interface PillItem {
+  id: string;
+  title: string;
+  Component: ComponentType<{ openPopover(Content: ComponentType<PluginPopoverProps>): void }>;
+}
+
+type HostPill = ComponentType<{ title: string; label: string; icon: string; onPress(): void }>;
+
+const currentLevel = () => getEnhancerPreferences().timelineLevel;
+
 /** Installs the pills and `/bp-timeline`. Returns the cleanup. */
-export function installTimelineLevelControl(client: Pick<PluginClientContext, "addComposerPill" | "addSlashCommand" | "openSettings"> & { paseo?: Pick<PaseoApi, "agents"> }): () => void {
+export function installTimelineLevelControl(
+  client: Pick<PluginClientContext, "addComposerPill" | "addSlashCommand" | "openSettings"> & {
+    paseo?: Pick<PaseoApi, "agents">;
+    addComposerPillItem?(item: PillItem): () => void;
+  },
+  options?: { preloadPills?: boolean },
+): () => void {
+  const ComposerPill = "ComposerPill" in ui ? (ui as typeof ui & { ComposerPill: HostPill }).ComposerPill : undefined;
+  if (client.addComposerPillItem && ComposerPill) {
+    const addItem = client.addComposerPillItem.bind(client);
+    const openSettings = () => { setSettingsTab("display"); client.openSettings(SETTINGS_SCREEN_ID); };
+    const Menu = (props: PluginPopoverProps) => createElement(TimelineLevelMenu, { ...props, select: switchLevel, openSettings });
+    // The compact sheet uses the registered title, even when the pill label changes.
+    const removeItem = followPreference((prefs) => resolveLanguage(prefs.language), () => {
+      const text = timelineLevelStrings(getEnhancerPreferences());
+      return addItem({
+        id: PILL_ID,
+        title: text.title,
+        Component({ openPopover }) {
+          useLevelToast();
+          const level = useSyncExternalStore(subscribeEnhancerPreferences, currentLevel, currentLevel);
+          return createElement(ComposerPill, { title: text.title, label: text.levels[level], icon: "ListCollapse", onPress: () => openPopover(Menu) });
+        },
+      });
+    });
+    const removeCommand = client.addSlashCommand(timelineLevelSlashCommand());
+    return () => { removeCommand(); removeItem(); };
+  }
+
   const control = createTimelineLevelControl(client);
-  active = control;
+  legacyControl = control;
   const removeCommand = client.addSlashCommand(timelineLevelSlashCommand(control));
-  const stopWatching = watchAgentPills(client.paseo, control);
+  // Native clients rely on timeline rows / `/bp-timeline` to add pills lazily
+  // instead of issuing a 50-agent list fetch on connect (#94).
+  const preload = options?.preloadPills ?? Platform.OS === "web";
+  const stopWatching = preload ? watchAgentPills(client.paseo, control) : () => {};
   return () => {
     stopWatching();
     removeCommand();
     control.remove();
-    if (active === control) active = null;
+    if (legacyControl === control) legacyControl = null;
   };
 }
 
-/** A plugin row's request for its agent's pill, for an agent the list missed; it also lends `/bp-timeline` its toast. */
-export function useTimelineLevelPill(agentId: string): void {
+/** Keep per-row agent subscriptions out of clients that mount their own pills. */
+export function legacyPillRequest(agentId: string) {
+  return legacyControl && createElement(LegacyPillRequest, { agentId, control: legacyControl });
+}
+
+function LegacyPillRequest({ agentId, control }: { agentId: string; control: TimelineLevelControl }) {
   const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
-  const toast = useToast();
+  useLevelToast();
   useEffect(() => {
-    if (workspaceId) active?.request(agentId, workspaceId);
-  }, [agentId, workspaceId]);
-  useEffect(() => {
-    rowToast = toast;
-  }, [toast]);
+    if (workspaceId) control.request(agentId, workspaceId);
+  }, [control, agentId, workspaceId]);
+  return null;
 }
 
 /** Tests: the toast a command would use. */
-export function setTimelineLevelToast(toast: ToastApi | null): void {
-  rowToast = toast;
+export function setTimelineLevelToast(toast: ui.ToastApi | null): void {
+  levelToast = toast;
 }

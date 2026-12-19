@@ -21,6 +21,20 @@ function fakeApi(pages: (Page | Error)[]) {
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("first prompt", () => {
+  it("reads every page of one request through the handle it began with", async () => {
+    // A routed board API answers `ref` by where the card is now: once the card leaves its host, a later ref goes elsewhere.
+    const first = vi.fn(async () => ({ error: null, entries: [{ item: { type: "assistant_message", text: "hi" } }], hasNewer: true, endCursor: { epoch: "e", seq: 8 } }));
+    const later = vi.fn(async () => ({ error: null, entries: [{ item: { type: "user_message", text: "Start here" } }], hasNewer: false }));
+    let refs = 0;
+    const timeline = { refetch: vi.fn(async (options: { cursor?: unknown }) => (options.cursor ? later() : first())) };
+    const elsewhere = { refetch: vi.fn(async () => ({ error: null, entries: [{ item: { type: "user_message", text: "Another host's" } }], hasNewer: false })) };
+    const api = { agents: { ref: () => (++refs === 1 ? { timeline } : { timeline: elsewhere }) } };
+    const store = createFirstPromptStore(api as never);
+    await store.request("moved");
+    expect(store.read("moved")).toMatchObject({ state: "ready", text: "Start here" });
+    expect(elsewhere.refetch).not.toHaveBeenCalled();
+    expect(timeline.refetch).toHaveBeenCalledTimes(2);
+  });
   it("marks a search-owned refresh of an empty prompt as loading", async () => {
     const held = heldApi();
     const store = createFirstPromptStore(held.api as never);
@@ -273,7 +287,46 @@ describe("first prompt, what a request shows at once", () => {
     expect(seen[0]!.after).toBe(seen[0]!.shown);
     expect(held.refetch).toHaveBeenCalledTimes(1);
   });
+
+  it("extracts validated structured user_message images including image-only prompts", () => {
+    const valid = {
+      id: "upload_01234567-0123-4123-8123-0123456789ab",
+      fileName: "shot.png",
+      mimeType: "image/png",
+      size: 128,
+      path: "/home/alice/.paseo/uploads/upload_01234567-0123-4123-8123-0123456789ab/shot.png",
+    };
+    const invalid = {
+      id: "upload_01234567-0123-4123-8123-0123456789ab",
+      fileName: "other.png",
+      mimeType: "image/png",
+      size: 128,
+      path: "/home/alice/.paseo/uploads/upload_01234567-0123-4123-8123-0123456789ab/shot.png",
+    };
+    expect(firstPromptMessage([{
+      timestamp: "2026-12-18T16:00:00Z",
+      item: { type: "user_message", text: "报错了", images: [valid, invalid, valid] },
+    }])).toEqual({
+      state: "ready",
+      text: "报错了",
+      images: [{ name: "shot.png", path: valid.path, mime: "image/png", size: 128 }],
+      timestamp: "2026-12-18T16:00:00Z",
+    });
+    expect(firstPromptMessage([{
+      timestamp: "2026-12-18T16:01:00Z",
+      item: { type: "user_message", text: "   ", images: [valid] },
+    }])).toEqual({
+      state: "ready",
+      text: "",
+      images: [{ name: "shot.png", path: valid.path, mime: "image/png", size: 128 }],
+      timestamp: "2026-12-18T16:01:00Z",
+    });
+    expect(firstPromptMessage([{
+      item: { type: "user_message", text: "   ", images: [invalid] },
+    }])).toBeNull();
+  });
 });
+
 
 describe("useFirstPrompt", () => {
   function mount(api: unknown, auto: boolean) {

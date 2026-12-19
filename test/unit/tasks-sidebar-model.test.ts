@@ -135,6 +135,47 @@ describe("sidebar selection", () => {
     expect(run({ type: "click", id: "a" }, { type: "clear" })).toBe(NO_SELECTION);
   });
 
+  it("tells two hosts' tasks under one id apart", () => {
+    const studio = run({ type: "click", id: "a", host: "studio" });
+    expect(studio).toEqual({ id: "a", host: "studio", tab: "messages", back: [] });
+    // The same id on another host is another task: a click shows it, not keeps the first.
+    expect(selectionReducer(studio, { type: "click", id: "a", host: "mini" })).toEqual({ id: "a", host: "mini", tab: "messages", back: [] });
+    expect(selectionReducer(studio, { type: "click", id: "a" })).toEqual({ id: "a", tab: "messages", back: [] });
+    // A jump stays on the host, and going back returns to the card's host.
+    const jumped = selectionReducer(studio, { type: "jump", id: "b" });
+    expect(jumped).toEqual({ id: "b", host: "studio", tab: "messages", back: [{ id: "a", host: "studio", tab: "messages" }] });
+    expect(selectionReducer(selectionReducer(run({ type: "click", id: "a" }), { type: "jump", id: "b" }), { type: "click", id: "c", host: "mini" })).toEqual({ id: "c", host: "mini", tab: "messages", back: [] });
+    expect(selectionReducer(jumped, { type: "back" })).toEqual({ id: "a", host: "studio", tab: "messages", back: [] });
+  });
+
+  it("disambiguates two provider subagents sharing a child id under different parents, and separates them from a same-id real task", () => {
+    const subUnderA = run({ type: "click", id: "child-1", subagentParentId: "parent-A" });
+    expect(subUnderA).toEqual({ id: "child-1", subagentParentId: "parent-A", tab: "messages", back: [] });
+    // Clicking same child-1 under parent-B updates selection instead of treating it as a no-op!
+    const subUnderB = selectionReducer(subUnderA, { type: "click", id: "child-1", subagentParentId: "parent-B" });
+    expect(subUnderB).toEqual({ id: "child-1", subagentParentId: "parent-B", tab: "messages", back: [] });
+    // Clicking a real task with id "child-1" records `subagentParentId: null` so removing the real task never falls back to a subagent!
+    const realTask = selectionReducer(subUnderB, { type: "click", id: "child-1", subagentParentId: null });
+    expect(realTask).toEqual({ id: "child-1", subagentParentId: null, tab: "messages", back: [] });
+    // Jumping from subUnderA to parent-A resolves to the real parent and going back restores `subagentParentId: "parent-A"`!
+    const jumpedToParent = selectionReducer(subUnderA, { type: "jump", id: "parent-A" });
+    expect(jumpedToParent).toEqual({
+      id: "parent-A",
+      tab: "messages",
+      back: [{ id: "child-1", subagentParentId: "parent-A", tab: "messages" }],
+    });
+    expect(selectionReducer(jumpedToParent, { type: "back" })).toEqual(subUnderA);
+    // Clicking a provider subagent whose id equals its parent's id still keeps the parent in `back`!
+    const subSameAsParent = run({ type: "click", id: "parent-A", parent: "parent-A", subagentParentId: "parent-A" });
+    expect(subSameAsParent).toEqual({
+      id: "parent-A",
+      subagentParentId: "parent-A",
+      tab: "messages",
+      back: [{ id: "parent-A", tab: "messages" }],
+    });
+  });
+
+
   it("jumps to a parent or subtask and goes back through the earlier cards", () => {
     const jumped = run({ type: "click", id: "a" }, { type: "jump", id: "b" }, { type: "jump", id: "c" });
     expect(jumped).toEqual({ id: "c", tab: "messages", back: [{ id: "a", tab: "messages" }, { id: "b", tab: "messages" }] });

@@ -1,14 +1,16 @@
+import { pluginRoot } from "../../components/focus-ring";
 import { SHEET_SURFACE_INSET, SHEET_SURFACE_PADDING } from "../../ui/tokens/sheet";
-import React, { useRef, useState, type ReactNode } from "react";
+import React, { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import { Icon, Modal, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { MENU, type MenuSection } from "../../ui/menu/cascade-menu";
+import { MENU, type MenuItem, type MenuSection } from "../../ui/menu/cascade-menu";
+import { MENU_FOCUS, menuKeyReducer, selectableItems } from "../../ui/menu/menu-model";
 import { TaskText as Text, TasksTypography, HOST_FONT as F, HOST_LINE, useTasksFontScale, taskControlHeight } from "../typography";
 import { getEnhancerPreferences } from "../../preferences";
 import { copiedToast, toolbarLabel } from "../../i18n/toolbar-strings";
 import { COPY_FAILED_MESSAGE } from "../../ui/copy-controller";
-import { remoteCard, type TaskCard } from "../model";
+import { canFocusHost, remoteCard, type TaskCard } from "../model";
 import type { CardFilterKind, CardFilterState } from "../board/filter-options";
 import { cardStrings } from "./strings";
 import { TaskRenameDialog } from "./rename-dialog";
@@ -22,6 +24,7 @@ export const CARD_MENU_WIDTH = 280;
 
 export interface CardMenuActions {
   open?(): void;
+  focusHost?(): void;
   rename?(): void;
   autoTitle?(): void;
   autoTitlePending?: boolean;
@@ -47,7 +50,7 @@ export interface CardMenuActions {
   /** The menu icon colour. The leading callback is handed the row's fill, not this. */
   iconColor?: string;
   unarchive?(): void;
-  /** A done task: Archive, as Paseo's own. */
+  /** A task in review or done: Archive, as Paseo's own. */
   archive?(): void;
 }
 
@@ -59,7 +62,10 @@ export interface CardMenuActions {
  * Mark unread, Unarchive, Archive). A copy whose value the card lacks is left out, so
  * is a write the task cannot take, and so is an empty group.
  */
-export function cardMenuSections(card: TaskCard, strings: ReturnType<typeof cardStrings>, actions: CardMenuActions): MenuSection[] {
+export function cardMenuSections(card: TaskCard, strings: ReturnType<typeof cardStrings>, given: CardMenuActions): MenuSection[] {
+  // Another host's task on the all-hosts board: renames, titles and marks
+  // go through this plugin's server, which only knows its own host.
+  const actions = remoteCard(card) ? { ...given, rename: undefined, autoTitle: undefined, read: undefined, unread: undefined, stop: undefined } : given;
   const location = card.location;
   const copies: [key: string, label: string, toast: string, icon: string, shortcut: string, text: string | null][] = [
     // A provider subagent's id is its tool call's, not a session's.
@@ -88,10 +94,13 @@ export function cardMenuSections(card: TaskCard, strings: ReturnType<typeof card
       key: "open",
       items: [
         ...(actions.open ? [{ key: "open", label: strings.openTab, icon: "ArrowUpRight", shortcut: "Enter", onSelect: actions.open }] : []),
+        ...(actions.open && actions.focusHost && canFocusHost(card)
+          ? [{ key: "focus-host", label: strings.focusHost, detail: card.host.label, icon: "LocateFixed", onSelect: actions.focusHost }]
+          : []),
         ...(!card.subagent && actions.rename ? [{ key: "rename", label: strings.renameTitle, icon: "Pencil", shortcut: "R", keepOpen: true, onSelect: actions.rename }] : []),
         ...(!card.subagent && actions.autoTitle ? [{ key: "auto-title", label: actions.autoTitlePending ? strings.autoTitlePending : strings.autoTitle, icon: "Sparkles", shortcut: "T", leading: actions.autoTitleLeading, disabled: actions.autoTitlePending, onSelect: actions.autoTitle }] : []),
         ...(actions.openParent ? [{ key: "open-parent", label: strings.openParent, icon: "CornerLeftUp", shortcut: "O", onSelect: actions.openParent }] : []),
-        ...(actions.revealParent ? [{ key: "reveal-parent", label: strings.revealParentCard, icon: "LocateFixed", shortcut: "L", onSelect: actions.revealParent }] : []),
+        ...(actions.revealParent ? [{ key: "reveal-parent", label: strings.revealParentCard, icon: "LocateFixed", shortcut: "B", onSelect: actions.revealParent }] : []),
       ],
     },
     {
@@ -179,16 +188,33 @@ export function CardContextMenu(props: {
   strings: ReturnType<typeof cardStrings>;
   actions: Omit<CardMenuActions, "copy">;
   theme: PluginTheme;
+  /**
+   * A menu key pressed on the focused card with no menu open: its row runs
+   * as if chosen here, and the menu is drawn only to show a row's submenu
+   * (Filter, Stop with subtasks). A key no row takes closes at once.
+   */
+  shortcut?: string;
   onClose(): void;
 }) {
   const { point } = props;
   const copy = useMenuCopy();
   const [editing, setEditing] = useState(false);
-  // Another host's card: what this plugin's server does for its own host's agents (Stop, marks, Unarchive, titles) is left out.
-  const remote = remoteCard(props.card);
-  const actions = remote ? { ...props.actions, stop: undefined, read: undefined, unread: undefined, unarchive: undefined, autoTitle: undefined } : props.actions;
-  const sections = cardMenuSections(props.card, props.strings, { ...actions, copy, rename: remote ? undefined : () => setEditing(true), iconColor: actions.iconColor ?? props.theme.colors.foregroundMuted });
+  const sections = cardMenuSections(props.card, props.strings, { ...props.actions, copy, rename: () => setEditing(true), iconColor: props.actions.iconColor ?? props.theme.colors.foregroundMuted });
   const scale = useTasksFontScale();
+  // Read once, on the menu's first render: what the key did is not redone when the card changes.
+  const [shortcut] = useState(() => (props.shortcut ? cardMenuShortcut(sections, props.shortcut) : null));
+  useLayoutEffect(() => {
+    if (!shortcut || shortcut.kind === "submenu") return;
+    if (shortcut.kind === "select") {
+      shortcut.item.onSelect?.();
+      if (shortcut.item.keepOpen) return;
+    }
+    props.onClose();
+    // Once, on mount, as the key was pressed once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  if (shortcut && shortcut.kind === "none") return null;
+  if (shortcut && shortcut.kind === "select" && !editing) return null;
   if (editing) {
     return <TaskRenameDialog agentId={props.card.id} title={props.card.title} strings={props.strings} theme={props.theme} onClose={props.onClose}
       blockedReason={taskOperationIssue(props.card, "rename") ? taskIssueText(taskOperationIssue(props.card, "rename")!, props.strings === cardStrings("en") ? "en" : "zh") : undefined}
@@ -196,7 +222,7 @@ export function CardContextMenu(props: {
       canAutoTitle={Boolean(props.actions.autoTitle)} autoTitlePending={props.actions.autoTitlePending} />;
   }
   if (point) {
-    return <PointMenu point={point} sections={sections} theme={props.theme} width={CARD_MENU_WIDTH} submenuWidth={SUBMENU_WIDTH}
+    return <PointMenu point={point} sections={sections} theme={props.theme} width={CARD_MENU_WIDTH} submenuWidth={SUBMENU_WIDTH} initialKey={shortcut?.kind === "submenu" ? props.shortcut : undefined}
       closeLabel={toolbarLabel("Close menu", props.strings === cardStrings("en") ? "en" : "zh")} testID="task-card-menu" onClose={props.onClose} />;
   }
   if (!point) {
@@ -205,7 +231,7 @@ export function CardContextMenu(props: {
       <Modal title={props.card.title} open onOpenChange={(open) => !open && props.onClose()}>
         <Modal.Content contentContainerStyle={{ paddingVertical: 8, paddingHorizontal: SHEET_SURFACE_INSET, gap: 0 }}>
           <TasksTypography theme={props.theme}>
-            <View testID="task-card-menu">
+            <View {...pluginRoot} testID="task-card-menu">
               {sections.map((section, index) => (
                 <View key={section.key} style={index > 0 ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border, marginTop: 6, paddingTop: 6, marginHorizontal: -SHEET_SURFACE_INSET, paddingHorizontal: SHEET_SURFACE_INSET } : undefined}>
                   {section.items.flatMap((item) => item.submenu ? item.submenu.flatMap((group) => group.items) : [item]).map((item) => {
@@ -241,6 +267,18 @@ export function CardContextMenu(props: {
       </Modal>
     );
   }
+}
+
+/**
+ * What a menu key does on a card's menu, by the menu's own key rule
+ * (`menuKeyReducer`): run a row, open a row's submenu, or nothing.
+ */
+export function cardMenuShortcut(sections: readonly MenuSection[], key: string): { kind: "select"; item: MenuItem } | { kind: "submenu" } | { kind: "none" } {
+  const items = selectableItems(sections);
+  const result = menuKeyReducer(MENU_FOCUS, key, items, null);
+  if (result.effect?.type === "select") return { kind: "select", item: items[result.effect.index]! };
+  if (result.handled && result.focus.open !== null) return { kind: "submenu" };
+  return { kind: "none" };
 }
 
 /** Stop's and Filter's submenus. */

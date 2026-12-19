@@ -25,6 +25,7 @@ import { connectPage, launchChrome, serveWebHost, webHostAvailable, webHostVersi
 import { pluginCopy } from "./helpers/plugin-copy";
 
 const PROVIDER = "bp-footer";
+const BUILTIN_PROVIDERS = ["claude", "codex", "copilot", "opencode", "pi", "omp", "antigravity", "grok", "fx", "goose", "hoplite", "muse"];
 const providerDir = path.resolve(__dirname, "footer-provider");
 /** Between the reply footer and the host footer right under it (`HOST_FOOTER_GAP`). */
 const GAP = 4;
@@ -86,6 +87,7 @@ describe.skipIf(!runnable)("reply footer over the host's turn footer, in the rea
   let plugin: string;
   let cwd: string;
   let page: Page;
+  let agentUrl: string;
   let errors: string[];
 
   /** Waits until the agent's turns, including a run it starts itself, have settled. */
@@ -102,7 +104,14 @@ describe.skipIf(!runnable)("reply footer over the host's turn footer, in the rea
   beforeAll(async () => {
     web = await serveWebHost();
     // The web client connects from its own origin.
-    daemon = await createPrivateDaemon({ config: { daemon: { cors: { allowedOrigins: [web.url] } } } });
+    // Only the test provider runs: no relay, usage polling or built-in (real) provider.
+    daemon = await createPrivateDaemon({
+      config: {
+        daemon: { cors: { allowedOrigins: [web.url] }, relay: { enabled: false }, usage: { enabled: false } },
+        agents: { providers: Object.fromEntries(BUILTIN_PROVIDERS.map((id) => [id, { enabled: false }])) },
+      },
+      cleanEnv: true,
+    });
     const settings = path.join(daemon.home, "plugin-settings", "better-paseo");
     fs.mkdirSync(settings, { recursive: true });
     fs.writeFileSync(path.join(settings, "timeline-translation.json"), JSON.stringify({
@@ -116,6 +125,8 @@ describe.skipIf(!runnable)("reply footer over the host's turn footer, in the rea
     cwd = path.join(daemon.home, "work");
     fs.mkdirSync(cwd, { recursive: true });
     connection = await connect(daemon.host, "better-paseo-footer-layout");
+    const providers = await connection.api.providers.snapshot();
+    expect(providers.entries.filter((entry) => entry.enabled).map((entry) => entry.provider)).toEqual([PROVIDER]);
 
     // One conversation holding every turn shape, oldest first.
     const prompts = [
@@ -123,7 +134,11 @@ describe.skipIf(!runnable)("reply footer over the host's turn footer, in the rea
       "reply:folded read:a.txt read:b.txt",   // calls the work card folds follow the reply (Grok)
       "reply:kept failcmd",                   // a failed command, which keeps its row, follows the reply
       "reply:runs bg",                        // the agent's own next run opens with a row
-      "latefailcmd boundary:`SyncTests`_分割线之间的文字 read:a.txt read:b.txt boundary:newest", // the failed row above the reply carries a later timestamp
+      "reply:expanded sentprompt boundary:expanded-rule", // a folded turn: its rows indent, its closing rule reply does not
+      "reply:planned createplan",             // Cursor's CreatePlan think row stays after the reply (#68)
+      "reply:pondered think",                 // ordinary thinking after the reply is still dropped
+      "reply:merged failedit:merged.ts failedit:merged.ts failedit:merged.ts failcmd failcmd", // three failed edits draw one row
+      "sentprompt boundary:after-tool latefailcmd boundary:`SyncTests`_分割线之间的文字 read:a.txt read:b.txt boundary:newest", // the failed row above the reply carries a later timestamp
     ];
     const agent = await connection.api.agents.create({ config: { provider: `${PROVIDER}/footer` }, cwd, title: "footer layout", prompt: prompts[0]! });
     await settle(agent.id);
@@ -137,8 +152,14 @@ describe.skipIf(!runnable)("reply footer over the host's turn footer, in the rea
     const connected = await connectPage(browser, web.url, daemon.host, { width: 1400, height: 3000 });
     page = connected.page;
     errors = connected.errors;
-    await page.goto(`${web.url}/h/${connected.serverId}/agent/${agent.id}`);
-    await page.locator('[data-testid="footer-toolbar"]').nth(5).waitFor({ timeout: 120_000 });
+    agentUrl = `${web.url}/h/${connected.serverId}/agent/`;
+    await page.goto(agentUrl + agent.id);
+    // Paseo 0.19 asks before it runs a plugin in the app; this checkout's copy is the one under test.
+    const toolbars = page.locator('[data-testid="footer-toolbar"]');
+    const allow = page.getByText("Allow", { exact: true });
+    await Promise.race([allow.waitFor({ timeout: 60_000 }), toolbars.first().waitFor({ timeout: 60_000 })]).catch(() => {});
+    if (await allow.isVisible()) await allow.click();
+    await toolbars.nth(5).waitFor({ timeout: 120_000 });
     // Footers settle a layout pass after they mount.
     await page.waitForTimeout(2_000);
   }, 900_000);
@@ -156,6 +177,7 @@ describe.skipIf(!runnable)("reply footer over the host's turn footer, in the rea
     { reply: "folded", why: "only calls the work card folds follow it" },
     { reply: "runs", why: "the agent's next run opens with a row, which the reply already took 12pt back for" },
     { reply: "background done", why: "a run the agent started itself, a prompt next" },
+    { reply: "pondered", why: "only hidden thinking follows it" },
     { reply: "newest", why: "the newest turn" },
   ])("puts the host footer 4pt under the reply footer: $reply ($why)", async ({ reply }) => {
     const at = await placement(page, reply);
@@ -178,19 +200,35 @@ describe.skipIf(!runnable)("reply footer over the host's turn footer, in the rea
     expect(at.host!.top).toBeGreaterThanOrEqual(at.between!.bottom);
   });
 
-  it("centers a reply between consecutive Codex boundaries", async () => {
+  it("leaves the host footer under Cursor's CreatePlan row after the reply (#68)", async () => {
+    // Drawn as a think row: its first line is the row text.
+    const at = await placement(page, "planned", "# Plan …");
+    expect(at.plugin, "reply footer").not.toBeNull();
+    expect(at.between, "CreatePlan row").not.toBeNull();
+    expect(at.host, "host turn footer").not.toBeNull();
+    expect(at.between!.top).toBeGreaterThanOrEqual(at.plugin!.bottom);
+    expect(at.host!.top).toBeGreaterThanOrEqual(at.between!.bottom);
+  });
+
+  it("spaces Codex boundaries after tools and between replies", async () => {
     await page.getByTestId("turn-summary").last().click();
     await page.getByText("SyncTests", { exact: true }).waitFor({ timeout: 5_000 });
     const gaps = await page.evaluate(() => {
       const blocks = [...document.querySelectorAll("[data-bcblock]")];
       const reply = blocks.find((block) => block.textContent === "SyncTests 分割线之间的文字")!.firstElementChild!;
+      const afterTool = blocks.find((block) => block.textContent === "after-tool")!;
+      const rule = afterTool.previousElementSibling!.firstElementChild!;
+      const roots = [...document.querySelectorAll("[data-bcroot]")];
+      const tool = roots.find((root) => root.textContent?.includes("Sent prompt"))!;
+      const toolGap = rule.getBoundingClientRect().top - tool.getBoundingClientRect().bottom;
       const next = blocks.find((block) => block.textContent === "newest")!;
       const above = reply.parentElement!.previousElementSibling!.firstElementChild!.getBoundingClientRect();
       const below = next.previousElementSibling!.firstElementChild!.getBoundingClientRect();
       const text = reply.getBoundingClientRect();
-      return { top: text.top - above.bottom, bottom: below.top - text.bottom };
+      const lateTool = roots.filter((root) => root.textContent?.includes("exit 1") && (root.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING)).at(-1)!;
+      return { lateToolGap: above.top - lateTool.getBoundingClientRect().bottom, toolGap, top: text.top - above.bottom, bottom: below.top - text.bottom };
     });
-    expect(gaps).toEqual({ top: 12, bottom: 12 });
+    expect(gaps).toEqual({ lateToolGap: 12, toolGap: 12, top: 12, bottom: 12 });
   });
 
   it("reveals a reply's translate control for keyboard and pointer without moving it", async () => {
@@ -214,6 +252,69 @@ describe.skipIf(!runnable)("reply footer over the host's turn footer, in the rea
     await button.hover();
     expect(await button.boundingBox()).toEqual(previous);
     await expect.poll(() => button.evaluate((element) => getComputedStyle(element).backgroundColor)).not.toBe("rgba(0, 0, 0, 0)");
+  });
+
+  it("spaces a Codex boundary below a row in an expanded turn", async () => {
+    // With turns collapsed, an expanded turn indents its rows; the reply
+    // closing the turn stays in the wider column outside them.
+    const summary = await page.evaluateHandle(() => {
+      const reply = [...document.querySelectorAll("[data-bcblock]")].find((block) => block.textContent === "expanded-rule")!;
+      return [...document.querySelectorAll('[data-testid="turn-summary"]')]
+        .filter((element) => element.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).at(-1)!;
+    });
+    await summary.asElement()!.click();
+    await page.getByText("expanded", { exact: true }).waitFor({ timeout: 5_000 });
+    await page.waitForTimeout(500);
+    const gap = await page.evaluate(() => {
+      const block = [...document.querySelectorAll("[data-bcblock]")].find((element) => element.textContent === "expanded-rule")!;
+      const rule = block.previousElementSibling!.firstElementChild!.getBoundingClientRect();
+      const row = [...document.querySelectorAll("[data-bcroot]")]
+        .filter((root) => root.textContent?.includes("Sent prompt") && (root.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING))
+        .at(-1)!.getBoundingClientRect();
+      return { gap: rule.top - row.bottom, indented: row.left > rule.left };
+    });
+    expect(gap).toEqual({ gap: 12, indented: true });
+  });
+
+  it("spaces a merged row from the next row as a single row", async () => {
+    // Its other members draw nothing, and the host hangs its gap under each.
+    const summary = await page.evaluateHandle(() => {
+      const reply = [...document.querySelectorAll("[data-bcblock]")].find((block) => block.textContent === "merged")!;
+      return [...document.querySelectorAll('[data-testid="turn-summary"]')]
+        .filter((element) => element.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).at(-1)!;
+    });
+    await summary.asElement()!.click();
+    await page.getByText("merged", { exact: true }).waitFor({ timeout: 5_000 });
+    await page.waitForTimeout(500);
+    const gaps = await page.evaluate(() => {
+      const reply = [...document.querySelectorAll("[data-bcblock]")].find((block) => block.textContent === "merged")!;
+      const rows = [...document.querySelectorAll("[data-bcroot]")]
+        .filter((root) => root.getBoundingClientRect().height > 0 && (reply.compareDocumentPosition(root) & Node.DOCUMENT_POSITION_FOLLOWING))
+        .map((root) => ({ text: root.textContent ?? "", box: root.getBoundingClientRect() }));
+      const edit = rows.findIndex((row) => row.text.includes("merged.ts"));
+      const [first, second] = rows.slice(edit + 1).filter((row) => row.text.includes("exit 1"));
+      return { merged: first!.box.top - rows[edit]!.box.bottom, single: second!.box.top - first!.box.bottom };
+    });
+    expect(gaps.merged, JSON.stringify(gaps)).toBe(gaps.single);
+  });
+
+  it("keeps the footer tight when a resolved Codex question repeats after the reply", async () => {
+    const agent = await connection.api.agents.create({ config: { provider: `${PROVIDER}/footer` }, cwd,
+      title: "async question", prompt: "reply:proposal cmd question wait:100 boundary:waiting" });
+    await settle(agent.id);
+    await connection.api.agents.ref(agent.id).send("reply:accepted");
+    await settle(agent.id);
+    await page.evaluate(() => {
+      const key = "@paseo:app-settings";
+      localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key) ?? "{}"), chatDisplay: "full" }));
+    });
+    await page.goto(agentUrl + agent.id);
+    await page.getByText("waiting", { exact: true }).waitFor();
+    await page.waitForTimeout(2_000);
+    const at = await placement(page, "waiting");
+    expect(at.host!.top - at.plugin!.bottom).toBeCloseTo(GAP, 0);
+    expect(Number(at.correction)).toBe(0);
+    await expect.poll(() => page.getByText("Proceed?", { exact: true }).count()).toBe(1);
   });
 
   it("raises no page errors", () => {

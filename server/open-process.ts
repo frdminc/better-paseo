@@ -2,6 +2,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { Socket } from "node:net";
+import { EDITOR_LAUNCH } from "./editor-catalog";
 import { editorCommand, isElectronEditor, type Editor } from "./editor-target";
 import { shellOpenCommand, type PathEntry } from "./open-path";
 
@@ -11,15 +12,47 @@ export class LaunchUnconfirmedError extends Error {
   }
 }
 
+class LaunchExitError extends Error {
+  constructor(failure: string, readonly exitCode: number | null, stderr: string, readonly stderrTail: string) {
+    super(`${failure} (exit ${exitCode})${stderr ? `: ${stderr}` : ""}`);
+  }
+}
+
+const MAC_NO_DEFAULT_APP = /\s\((?:Error Domain=NSOSStatusErrorDomain Code=-10814(?:[ \t][^\r\n]*)?|kLSApplicationNotFoundErr)\)\.?\s*$/;
+
 /** Runs the platform's opener without a shell. */
-export async function openWithShell(target: string, entry: PathEntry, realTarget = target): Promise<void> {
-  const { command, args, windowsVerbatimArguments } = shellOpenCommand(process.platform, target, entry, realTarget);
-  const isWindows = process.platform === "win32";
+export async function openWithShell(target: string, entry: PathEntry, realTarget = target, forceReveal = false): Promise<void> {
+  const platform = process.platform;
+  const { command, args, windowsVerbatimArguments } = shellOpenCommand(platform, target, entry, realTarget, forceReveal);
+  const isWindows = platform === "win32";
   // Explorer's exit code means nothing, so starting it is the success.
   const completion = isWindows ? "spawn" : "exit";
-  // Explorer applies windowsHide to the folder window it opens.
-  const child = spawn(command, args, { detached: true, windowsHide: !isWindows, stdio: completion === "exit" ? ["ignore", "ignore", "pipe"] : "ignore", ...(windowsVerbatimArguments ? { windowsVerbatimArguments } : null) });
-  await waitForOpen(child, completion, "Failed to open path");
+  const launch = (launchArgs: string[]) => {
+    const child = spawn(command, launchArgs, {
+      detached: true,
+      // Explorer applies windowsHide to the folder window it opens.
+      windowsHide: !isWindows,
+      stdio: completion === "exit" ? ["ignore", "ignore", "pipe"] : "ignore",
+      ...(windowsVerbatimArguments ? { windowsVerbatimArguments } : null),
+    });
+    return waitForOpen(child, completion, "Failed to open path");
+  };
+
+  try {
+    await launch(args);
+  } catch (error) {
+    if (
+      platform !== "darwin" ||
+      !entry.isFile() ||
+      args.length !== 1 ||
+      !(error instanceof LaunchExitError) ||
+      error.exitCode === null ||
+      !MAC_NO_DEFAULT_APP.test(error.stderrTail)
+    ) {
+      throw error;
+    }
+    await launch(["-R", target]);
+  }
 }
 
 const queryBrowser = promisify(execFile);
@@ -65,7 +98,7 @@ export async function openInBrowser(target: string): Promise<void> {
   await waitForOpen(child, completion, "Failed to open path");
 }
 
-/** Opens a file in the chosen editor without a shell. */
+/** Opens a file in the chosen editor on the daemon host. */
 export async function openInEditor(app: Editor, target: string): Promise<void> {
   const editor = await editorCommand(app);
   const env = { ...process.env };
@@ -74,7 +107,17 @@ export async function openInEditor(app: Editor, target: string): Promise<void> {
     if (key.toUpperCase() === "ELECTRON_RUN_AS_NODE") delete env[key];
   }
   if (isElectronEditor(app) && process.platform === "linux") env.DONT_PROMPT_WSL_INSTALL = "1";
-  const child = spawn(editor.command, [...editor.args, target], { detached: true, windowsHide: true, stdio: ["ignore", "ignore", "pipe"], env });
+  const terminal = EDITOR_LAUNCH[app].kind === "terminal";
+  const args = [...editor.args, target];
+  // Terminal types the command into a new session. Control keys act before shell quoting.
+  if (terminal && process.platform === "darwin" && args.slice(2).some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
+    throw new Error("Terminal cannot open paths containing control characters");
+  }
+  // Windows Terminal treats semicolons as command separators even inside arguments.
+  const windowsTerminal = terminal && process.platform === "win32";
+  const child = spawn(editor.command, windowsTerminal ? args.map((arg) => arg.replaceAll(";", "\\;")) : args, {
+    detached: true, windowsHide: !windowsTerminal, stdio: ["ignore", "ignore", "pipe"], env,
+  });
   await waitForOpen(child, editor.completion === "spawn" ? "gui" : "exit", `Failed to open file with ${app}`);
 }
 
@@ -85,8 +128,12 @@ export async function openInEditor(app: Editor, target: string): Promise<void> {
  */
 export async function waitForOpen(child: ChildProcess, completion: "spawn" | "exit" | "gui", failure: string): Promise<void> {
   let stderr = "";
+  let stderrTail = "";
   child.stderr?.on("data", (chunk: Buffer) => {
-    if (stderr.length < 2048) stderr = (stderr + chunk.toString("utf8")).slice(0, 2048);
+    const text = chunk.toString("utf8");
+    if (stderr.length < 2048) stderr = (stderr + text).slice(0, 2048);
+    // The diagnostic follows the file URL, whose escaping can make it long.
+    stderrTail = (stderrTail + text).slice(-2048);
   });
   // Reading stderr must not hold the daemon open.
   if (child.stderr instanceof Socket) child.stderr.unref();
@@ -113,7 +160,7 @@ export async function waitForOpen(child: ChildProcess, completion: "spawn" | "ex
         if (settled) return;
         clearTimeout(grace);
         if (code === 0) return finish();
-        const report = () => finish(new Error(`${failure} (exit ${code})${stderr.trim() ? `: ${stderr.trim()}` : ""}`));
+        const report = () => finish(new LaunchExitError(failure, code, stderr.trim(), stderrTail));
         // A launcher's last stderr can arrive after its exit.
         if (!child.stderr || child.stderr.readableEnded) return report();
         child.stderr.once("end", report);

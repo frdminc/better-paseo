@@ -19,8 +19,9 @@ import { boardIsCompact } from "./navigation";
 import { PhoneBoard } from "./phone-board";
 import { BOARD_STRINGS } from "./strings";
 import { useBoard, type BoardLayoutHandlers } from "./use-board";
+import { BoardProjectIcons } from "../cards/project-icon";
 import { TaskQuestionDialog } from "../cards/question-dialog";
-import { consumeBoardOpen } from "./params";
+import { consumeBoardOpenTarget } from "./params";
 import { openedTask } from "../data";
 
 /**
@@ -44,14 +45,18 @@ export function TasksBoardScreen(props: PluginScreenProps) {
   const paseo = usePaseo();
   const token = props.params.openRequest;
   useEffect(() => {
-    const agentId = consumeBoardOpen(props.host.id, token);
-    if (!agentId) return;
+    const target = consumeBoardOpenTarget(props.host.id, token);
+    if (!target) return;
     if (!navigation) {
       toast.error(language === "zh" ? "无法打开任务：当前客户端不支持导航" : "Cannot open task: navigation is unavailable in this client");
       return;
     }
-    navigation.openAgent({ agentId });
-    openedTask(paseo, agentId);
+    if (target.serverId) {
+      navigation.openAgent({ agentId: target.agentId, serverId: target.serverId });
+      return;
+    }
+    navigation.openAgent({ agentId: target.agentId });
+    openedTask(paseo, target.agentId);
   }, [props.host.id, token, navigation, toast, language, paseo]);
   const store = useTasksEnabledStore();
   // Off, as the startup read or the settings page said: say so, and read nothing more.
@@ -81,7 +86,7 @@ function BoardBlank(props: PluginScreenProps) {
 }
 
 /** The layout follows the host's: the phone layout on its compact layout, the lanes everywhere else. */
-function BoardContent(props: PluginScreenProps) {
+function BoardContent(props: PluginScreenProps & { setTitle?: (title: string | null) => void }) {
   const rootRef = useRef<View>(null);
   // The board can open before any chat row resolved the theme's selection fill.
   const colorKey = themeKey(props.theme);
@@ -89,6 +94,15 @@ function BoardContent(props: PluginScreenProps) {
   const handlers = useRef<BoardLayoutHandlers | null>(null);
   const compact = boardIsCompact(props.layout.compact);
   const board = useBoard(props, rootRef, handlers, compact);
+  // Older hosts only support the registered screen title.
+  const { setTitle } = props;
+  const scope = board.params.hosts.length
+    ? board.hosts.options.filter((host) => host.on).map((host) => host.label).join(board.language === "zh" ? "、" : ", ")
+    : board.strings.allHosts;
+  useEffect(() => {
+    setTitle?.(`${board.strings.name} / ${scope}`);
+    return () => setTitle?.(null);
+  }, [setTitle, board.strings.name, scope]);
   const Layout = compact ? PhoneBoard : DesktopBoard;
   const layout = useMemo(() => <Layout screen={props} board={board} rootRef={rootRef} handlers={handlers} />, [Layout, props, board]);
   return (
@@ -96,34 +110,14 @@ function BoardContent(props: PluginScreenProps) {
       <View {...pluginRoot} style={{ flex: 1, backgroundColor: props.theme.colors.surface0 }}>
         <SearchCoverageProvider cancelled={board.searchCancelled} setCancelled={board.setSearchCancelled} cancelText={board.strings.cancelSearch} resumeText={board.strings.resumeSearch} stoppedText={board.strings.searchStopped} status={board.searchStatus} historyLoading={board.searchHistoryLoading} historyError={board.tasks.historyError} retryHistory={board.tasks.clearHistoryError} historyLoadingText={board.strings.historyLoading} historyFailedText={board.strings.historyFailed} query={board.params.query} strings={board.fullConversationSearch ? board.strings.conversationSearchCoverage : board.strings.searchCoverage} fullConversation={board.fullConversationSearch} onFullConversationChange={board.setFullConversationSearch} fullConversationLabel={board.strings.fullConversationSearch} fullConversationShortLabel={board.strings.fullConversationShort} fullConversationHint={board.strings.fullConversationHint(board.fullConversationSearch)}>
           <MenuBoundsContext.Provider value={rootRef}>
-            {board.hostNotice ? <HostNotice text={board.hostNotice.text} failed={board.hostNotice.failed} theme={props.theme} /> : null}
-            {layout}
-            <TaskQuestionDialog store={board.questionDialog} paseo={board.paseo} cardById={board.cardById} submit={board.submitQuestions} compact={compact} onOpen={board.callbacks.onOpen} theme={props.theme} language={board.language} />
+            <BoardProjectIcons hostId={board.hostId}>
+              {layout}
+              <TaskQuestionDialog store={board.questionDialog} paseo={board.paseo} cardById={board.cardById} cardOn={board.cardOn} submit={board.submitQuestions} compact={compact} onOpen={board.callbacks.onOpen} theme={props.theme} language={board.language} />
+            </BoardProjectIcons>
           </MenuBoundsContext.Provider>
         </SearchCoverageProvider>
       </View>
     </TasksTypography>
-  );
-}
-
-/**
- * One quiet line above the board while another Paseo host's cards are
- * missing: it is offline or reconnecting, or online but its tasks could not
- * be read (`failed`, with a warning mark). It goes once every host is read
- * again (`data/hosts.ts`).
- */
-function HostNotice(props: { text: string; failed: boolean; theme: PluginScreenProps["theme"] }) {
-  const colors = props.theme.colors;
-  return (
-    <View
-      accessibilityRole="summary"
-      accessibilityLiveRegion="polite"
-      testID="host-notice"
-      style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 16, paddingVertical: 4, borderBottomWidth: HAIRLINE, borderBottomColor: colors.border }}
-    >
-      <Icon name={props.failed ? "CircleAlert" : "CloudOff"} size={13} color={props.failed ? colors.statusWarning : colors.foregroundMuted} />
-      <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: F.sm, lineHeight: HOST_LINE.sm, color: colors.foregroundMuted }}>{props.text}</Text>
-    </View>
   );
 }
 
@@ -132,7 +126,7 @@ function BoardOff(props: PluginScreenProps) {
   const colors = props.theme.colors;
   const open = tasksSettingsOpener();
   return (
-    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 24, backgroundColor: colors.surface0 }}>
+    <View {...pluginRoot} style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 24, backgroundColor: colors.surface0 }}>
       <View style={{ maxWidth: 360, alignItems: "center", gap: 8 }}>
         <Icon name="SquareKanban" size={20} color={colors.foregroundMuted} />
         <Text style={{ fontSize: F.lg, fontWeight: "600", color: colors.foreground, textAlign: "center" }}>{strings.boardOff}</Text>

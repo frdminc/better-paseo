@@ -7,7 +7,7 @@ import {
   CODE_FONT_SIZE_MIN,
   clampBlockFontSize,
   clampCodeFontSize,
-  DETAILS_FONT_SIZE_DEFAULT,
+  DETAILS_ZOOM_DEFAULT,
   HOVER_DELAY_DEFAULT,
   HOVER_DELAY_MAX,
   HOVER_DELAY_MIN,
@@ -85,6 +85,7 @@ export type PathDisplayPreference = "relative" | "absolute";
 export type RowLabelStylePreference = "icon" | "label" | "both";
 
 export interface EnhancerPreferences {
+  performanceLog: boolean;
   autoUpdateCheck: boolean;
   accent: AccentPreset;
   uiFont: UiFontPreference;
@@ -115,11 +116,8 @@ export interface EnhancerPreferences {
   hoverDelaySeconds: number;
   /** Whether a preview panel opens with its lines wrapped; its toolbar button flips it for that panel. */
   previewWrap: boolean;
-  /**
-   * Independent native details text size, set in settings, by a body pinch,
-   * or by the size badge. Does not change the timeline's typography.
-   */
-  detailsFontSize: number;
+  /** Percentage of the timeline body and code sizes, applied only inside details. */
+  detailsZoomPercent: number;
   /**
    * Tap a row to open its details in a drawer or panel (https://github.com/RoundRedDot/better-paseo/blob/f2ab453297c4ccb88a08e2129af0cb3528c4e628/docs/prototypes/block-details-sheet.md).
    * On by default; off brings back the long-press preview and tap-to-expand.
@@ -127,26 +125,20 @@ export interface EnhancerPreferences {
   blockDetails: boolean;
   /** Number the lines of a file, diff or command output in a preview panel. */
   previewLineNumbers: boolean;
-  /** Shade every other line of a file, diff or command output in a preview panel. */
-  previewStripes: boolean;
   /** Draw the chat with the plugin. Off leaves every chat row to Paseo; the Tasks board does not depend on it. */
   chatEnabled: boolean;
   timelineLevel: TimelineLevel;
-  /**
-   * Paseo maps a stream item to the plugin timeline item before any transformer
-   * runs, and that mapping carries only the text. Pasted images therefore never
-   * reach plugin code, so the enhanced bubble cannot draw them. Rewind is the
-   * host's menu when this Paseo exports one (`host-rewind.ts`); the SDK still
-   * exposes neither the rewind call nor which modes the provider supports.
-   * Prompts stay with the host by default, and the enhanced bubble is an opt-in.
-   */
-  enhancedUserBubble: boolean;
   /**
    * The Copy / Add to chat bar that follows a highlight. Web and desktop only:
    * iOS and Android route selection through the platform's own menu, which the
    * plugin cannot extend, so the toggle has no effect there.
    */
   selectionActions: boolean;
+  /**
+   * iOS and Android: a table cell's text selects like prose, with a cursor and
+   * handles. The hold and double tap that select cells are off then.
+   */
+  tableTextSelection: boolean;
   /**
    * The plugin's own markdown rendering for assistant replies. Off hands the
    * turn back to Paseo's renderer, which is the safety valve: the plugin
@@ -156,6 +148,8 @@ export interface EnhancerPreferences {
   assistantMarkdown: boolean;
   /** Leave replies containing UI fences to another renderer. */
   liveUiReplies: boolean;
+  /** The plugin's footer under a completed turn's final reply. Paseo 0.17.5 and later draw their own below it. */
+  showReplyFooter: boolean;
   /** Show each finished reply's reference ID (`Ref: PREFIX-id`) in its footer; the server issues them. */
   turnReferences: boolean;
   /** Where reference counters live; empty uses the plugin's own data folder. */
@@ -235,6 +229,7 @@ function readKey(store: PreferenceStorage | undefined, key: string, previous: st
 }
 
 export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
+  performanceLog: false,
   autoUpdateCheck: true,
   accent: "host",
   uiFont: "host",
@@ -249,16 +244,18 @@ export const DEFAULT_PREFERENCES: Readonly<EnhancerPreferences> = {
   hoverPreview: true,
   hoverDelaySeconds: HOVER_DELAY_DEFAULT,
   previewWrap: true,
-  detailsFontSize: DETAILS_FONT_SIZE_DEFAULT,
+  detailsZoomPercent: DETAILS_ZOOM_DEFAULT,
   blockDetails: true,
   previewLineNumbers: true,
-  previewStripes: true,
   chatEnabled: true,
   timelineLevel: "standard",
-  enhancedUserBubble: false,
   selectionActions: true,
+  tableTextSelection: false,
   assistantMarkdown: true,
-  liveUiReplies: false,
+  // Replies with ```ui/```app fences go to genui (or another live renderer)
+  // by default; without one Paseo shows ordinary Markdown.
+  liveUiReplies: true,
+  showReplyFooter: true,
   turnReferences: false,
   turnReferencesDir: "",
   passThroughTools: "",

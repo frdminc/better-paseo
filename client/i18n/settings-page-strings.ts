@@ -3,7 +3,7 @@
  * preview read it (both in the Tasks chunk); the language and the screen's
  * title are in `settings-strings.ts`.
  */
-import { SETTINGS_SCREEN_TITLES, type SettingsLanguage } from "./settings-strings";
+import { SYSTEM_APP_NAMES, SETTINGS_SCREEN_TITLES, type SettingsLanguage } from "./settings-strings";
 
 const en = {
   /** The screen's title: Paseo's plugin menu item and the page header. */
@@ -141,7 +141,7 @@ const en = {
   toolDetailDescription: "On, a failed call opens to show its error. A call you opened or closed yourself keeps your choice.",
   fileOpenTitle: "Open files with",
   fileOpenDescription: "Opens files on this host with the selected editor. The menu lists the editors installed there. System app opens files on macOS; on Windows and Linux it shows their location.",
-  fileOpenSystem: "System app",
+  fileOpenSystem: SYSTEM_APP_NAMES.en,
   fileOpenUnavailable: "File open setting unavailable until settings are restored.",
   pathsTitle: "File paths",
   pathsDescription:
@@ -158,9 +158,6 @@ const en = {
     "Reduce spacing between a finished reply and the next plugin row. Turn off if they overlap.",
 
   sectionMessages: "Messages",
-  bubbleTitle: "Enhanced prompt bubble",
-  bubbleDescription:
-    "Show token usage and a Copy button. Supported pasted images are displayed; other attachments stay with Paseo.",
   markdownTitle: "Plugin markdown for replies",
   liveUiTitle: "Let genui render interactive replies",
   turnReferencesTitle: "Reference ID on each reply",
@@ -186,6 +183,11 @@ const en = {
   markdownDocument: "Document",
   markdownCompact: "Compact",
   markdownTerminal: "Terminal",
+  replyFooterTitle: "Reply footer",
+  replyFooterDescription: "Copy, model, time, duration and Translate under each completed turn's final reply. Paseo 0.17.5 and later draw their own footer below it, so you can turn this off.",
+  tableTextTitle: "Select text in table cells",
+  tableTextDescription:
+    "On a phone, a long press in a cell selects its text like a paragraph. Selecting whole cells with a hold or a double tap is off then.",
   selectionTitle: "Selection toolbar",
   selectionDescription:
     "Selecting text in a card shows Copy and Add to chat. Add to chat inserts the selection into the composer and starts a new line. Code selections are inserted as code blocks.",
@@ -196,13 +198,13 @@ const en = {
     "Hover over a collapsed row or file path on desktop to preview it.",
   blockDetailsTitle: "Block details panel (preview)",
   blockDetailsDescription: "Mobile: tap a block for details; long-press for actions. Desktop: open details from the preview or right-click menu.",
-  detailsSizeTitle: "Details font size",
+  detailsSizeTitle: "Preview text zoom",
   detailsSizeDescription: (min: number, max: number, initial: number) =>
-    `${min}–${max}px for native mobile details, scaled with timeline text. Default: ${initial}px. Also adjustable in details.`,
+    `At ${initial}%, text and code match the conversation. Adjust from ${min}% to ${max}% here or in the preview.`,
   detailsSizeSmaller: "Smaller details text",
   detailsSizeLarger: "Larger details text",
-  detailsSizeValue: (size: number) => `Details font size ${size} pixels`,
-  detailsSizeReset: "Reset details font size",
+  detailsSizeValue: (size: number) => `Preview text zoom ${size}%`,
+  detailsSizeReset: "Reset preview text zoom",
   hoverDelayTitle: "Delay",
   hoverDelayDescription: (min: number, max: number) =>
     `Seconds the pointer rests on a row before its preview opens on desktop, ${min}–${max}.`,
@@ -212,8 +214,6 @@ const en = {
     "Wrap supported text in previews and details. The toolbar can toggle the current panel; some content always wraps.",
   previewLineNumbersTitle: "Line numbers",
   previewLineNumbersDescription: "Show line numbers in file, diff, command and raw code previews. Diffs use file line numbers.",
-  previewStripesTitle: "Alternating line shading",
-  previewStripesDescription: "Shades every other line, so a wrapped line is easy to follow.",
 
   agentIssues: {
     diagnostic_failed: "The host's provider diagnostic request failed. Retry the check.",
@@ -246,6 +246,7 @@ const en = {
   agentReferenceLabel: "Reference version",
   agentReferencePackage: (name: string) => `Reference source: npm ${name} latest tag`,
   agentLatestSource: "Latest source: official npm package latest tag",
+  agentClaudeSource: "Latest source: Claude Code native releases",
   agentAntigravitySource: "Latest source: official Antigravity CLI manifest",
   agentLatestPackage: (name: string) => `Latest source: npm ${name} latest tag`,
   agentOriginalInstaller: "An update command cannot be verified for this installation. Use its original installer.",
@@ -258,6 +259,8 @@ const en = {
   versionInfo: "Version information",
   versionDescription: "Compare this installation with the version in the Paseo plugin directory.",
   versionCheck: "Check for updates",
+  performanceLog: "Performance logging",
+  performanceLogDescription: "Save API timing and board update counts on this host. No message content. Up to 10 MiB.",
   versionAutoCheck: "Automatically check for updates",
   versionAutoCheckDescription: "While the selected host's board or settings are open, check the plugin directory and enabled Agent CLIs at most once every 24 hours.",
   versionCopyCommand: "Copy update command",
@@ -428,7 +431,7 @@ const zh: SettingsStrings = {
   toolDetailDescription: "开启后，失败的调用会自动展开并显示错误；你手动展开或折叠过的调用保持原样。",
   fileOpenTitle: "文件打开方式",
   fileOpenDescription: "在此主机使用所选编辑器打开文件。菜单只列出此主机上已安装的编辑器。“系统应用”在 macOS 打开文件，在 Windows 和 Linux 显示文件位置。",
-  fileOpenSystem: "系统应用",
+  fileOpenSystem: SYSTEM_APP_NAMES.zh,
   fileOpenUnavailable: "设置恢复前，文件打开方式不可用。",
   pathsTitle: "文件路径",
   pathsDescription: "相对路径从工作区算起，worktree 的主仓库以名称显示。复制时总是得到绝对路径。",
@@ -442,8 +445,6 @@ const zh: SettingsStrings = {
   replySpacingDescription: "缩小已完成回复与后续插件行的间距；重叠时请关闭。",
 
   sectionMessages: "消息",
-  bubbleTitle: "增强提问气泡",
-  bubbleDescription: "显示 token 用量和复制按钮；支持的粘贴图片一并显示，其他附件交给 Paseo。",
   markdownTitle: "回复使用插件 Markdown",
   liveUiTitle: "交给 genui 渲染交互式回复",
   turnReferencesTitle: "每条回复的引用编号",
@@ -465,6 +466,10 @@ const zh: SettingsStrings = {
   markdownDocument: "文档",
   markdownCompact: "紧凑",
   markdownTerminal: "终端",
+  replyFooterTitle: "回复信息栏",
+  replyFooterDescription: "在每轮最终回复下显示复制、模型、时间、耗时和翻译。Paseo 0.17.5 及以上版本会在下方显示自己的信息栏，可以关闭此项。",
+  tableTextTitle: "选择表格单元格中的文字",
+  tableTextDescription: "在手机上长按单元格可像段落一样选择文字。此时长按或双击选择整个单元格的功能将关闭。",
   selectionTitle: "选中文字工具栏",
   selectionDescription: "在卡片里选中文字后显示“复制”和“添加到对话”。添加到对话会把选中内容放进输入框并自动换行，选自代码时放成代码块。",
 
@@ -473,13 +478,13 @@ const zh: SettingsStrings = {
   hoverPreviewDescription: "桌面端鼠标停在折叠行或文件路径上时显示预览。",
   blockDetailsTitle: "区块详情面板（预览）",
   blockDetailsDescription: "移动端点按区块打开详情，长按显示菜单；桌面端从预览或右键菜单打开详情。",
-  detailsSizeTitle: "详情字号",
+  detailsSizeTitle: "预览文字缩放",
   detailsSizeDescription: (min: number, max: number, initial: number) =>
-    `${min}–${max}px，用于移动端详情，随时间线正文字号缩放；默认 ${initial}px，也可在详情中调整。`,
-  detailsSizeSmaller: "减小详情字号",
-  detailsSizeLarger: "增大详情字号",
-  detailsSizeValue: (size: number) => `详情字号 ${size} 像素`,
-  detailsSizeReset: "复原详情字号",
+    `默认 ${initial}%，正文和代码与对话中的字号一致。可在这里或预览面板中调整，范围为 ${min}%–${max}%。`,
+  detailsSizeSmaller: "减小预览文字缩放",
+  detailsSizeLarger: "增大预览文字缩放",
+  detailsSizeValue: (size: number) => `预览文字缩放 ${size}%`,
+  detailsSizeReset: "复原预览文字缩放",
   hoverDelayTitle: "延迟",
   hoverDelayDescription: (min: number, max: number) => `桌面端鼠标在行上停留多少秒后弹出预览，可填 ${min}–${max}。`,
   hoverDelayUnit: "秒",
@@ -487,8 +492,6 @@ const zh: SettingsStrings = {
   previewWrapDescription: "预览和详情中支持换行的文本自动换行，可在工具栏临时切换；部分内容始终换行。",
   previewLineNumbersTitle: "显示行号",
   previewLineNumbersDescription: "在文件、diff、命令输出和代码原文预览中显示行号；diff 使用文件行号。",
-  previewStripesTitle: "奇偶行底色",
-  previewStripesDescription: "隔行加一层底色，长行折行后也容易分清是哪一行。",
 
   agentIssues: {
     diagnostic_failed: "主机的 provider 诊断请求失败，请重新检查。",
@@ -521,6 +524,7 @@ const zh: SettingsStrings = {
   agentReferenceLabel: "参考版本",
   agentReferencePackage: (name: string) => `参考版本来源：npm ${name} 的 latest 标签`,
   agentLatestSource: "最新版本来源：npm 官方包的 latest 标签",
+  agentClaudeSource: "最新版本来源：Claude Code 原生发布渠道",
   agentAntigravitySource: "最新版本来源：Antigravity CLI 官方版本清单",
   agentLatestPackage: (name: string) => `最新版本来源：npm ${name} 的 latest 标签`,
   agentOriginalInstaller: "无法可靠确定此安装的更新命令，请使用原安装方式更新。",
@@ -533,6 +537,8 @@ const zh: SettingsStrings = {
   versionInfo: "版本信息",
   versionDescription: "与 Paseo 插件市场的版本比较。",
   versionCheck: "检查更新",
+  performanceLog: "性能日志",
+  performanceLogDescription: "在此主机记录接口耗时和看板更新次数，不含消息内容。最多保留 10 MiB。",
   versionAutoCheck: "自动检查更新",
   versionAutoCheckDescription: "打开所选主机的任务看板或设置页时，每 24 小时检查一次插件市场和该主机上已启用的 Agent CLI。",
   versionCopyCommand: "复制更新命令",

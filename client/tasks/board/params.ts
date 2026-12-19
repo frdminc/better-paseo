@@ -1,6 +1,7 @@
 import type { PluginScreenParams } from "@getpaseo/plugin/client";
 import { DONE_WINDOWS, type DoneWindow } from "../../../shared/tasks-settings";
-import { LANE_ORDER, type BoardFilters, type LaneId } from "../model";
+import { labelKey, normalizeLabelName } from "../label-colors";
+import { LANE_ORDER, type BoardFilters, type HostScope, type LaneId } from "../model";
 import { carriedSession, carrySession, forgetCarried } from "./carry";
 import { decodeSort, encodeSort, type BoardSort } from "./sort";
 
@@ -17,8 +18,8 @@ export interface BoardParams {
   workspaceIds: string[];
   providers: string[];
   labels: string[];
-  /** Host server ids; the host filter shows only while the board has several hosts. Absent: none picked. */
-  hosts?: string[];
+  /** The host filter's picks, by Paseo server id (the board's own included); none shows every host. */
+  hosts: string[];
   hideSubtasks: boolean | null;
   doneWindow: DoneWindow | null;
   /** One order for every lane; null keeps each lane's own (the spec's). Not a filter: clearing filters keeps it. */
@@ -30,6 +31,7 @@ export const EMPTY_PARAMS: BoardParams = {
   workspaceIds: [],
   providers: [],
   labels: [],
+  hosts: [],
   hideSubtasks: null,
   doneWindow: null,
   sort: null,
@@ -64,20 +66,30 @@ function decodeList(value: string | undefined): string[] {
   return out;
 }
 
-/** A host pick only when there is one, so a one-host board's params read as they always have. */
-function hostsParam(hosts: string[]): { hosts?: string[] } {
-  return hosts.length ? { hosts } : {};
+/** Canonicalize label picks: normalize whitespace, drop blanks, and keep one entry per daemon key. */
+export function canonicalizeLabels(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const name = normalizeLabelName(raw);
+    const key = name.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+  }
+  return out;
 }
 
 /** The params to open the board with; empty and following values are left out. */
 export function encodeBoardParams(params: BoardParams): PluginScreenParams {
   const out: PluginScreenParams = {};
   const query = params.query.trim();
+  const labels = canonicalizeLabels(params.labels);
   if (query) out[KEY.query] = query;
   if (params.workspaceIds.length) out[KEY.workspaceIds] = encodeList(params.workspaceIds);
   if (params.providers.length) out[KEY.providers] = encodeList(params.providers);
-  if (params.labels.length) out[KEY.labels] = encodeList(params.labels);
-  if (params.hosts?.length) out[KEY.hosts] = encodeList(params.hosts);
+  if (labels.length) out[KEY.labels] = encodeList(labels);
+  if (params.hosts.length) out[KEY.hosts] = encodeList(params.hosts);
   if (params.hideSubtasks !== null) out[KEY.hideSubtasks] = params.hideSubtasks ? "1" : "0";
   if (params.doneWindow !== null) out[KEY.doneWindow] = params.doneWindow;
   const sort = encodeSort(params.sort);
@@ -97,8 +109,8 @@ export function decodeBoardParams(params: PluginScreenParams | null | undefined)
     query: read(KEY.query)?.trim() ?? "",
     workspaceIds: decodeList(read(KEY.workspaceIds)),
     providers: decodeList(read(KEY.providers)),
-    labels: decodeList(read(KEY.labels)),
-    ...hostsParam(decodeList(read(KEY.hosts))),
+    labels: canonicalizeLabels(decodeList(read(KEY.labels))),
+    hosts: decodeList(read(KEY.hosts)),
     hideSubtasks: sub === "1" ? true : sub === "0" ? false : null,
     doneWindow: (DONE_WINDOWS as readonly string[]).includes(win ?? "") ? (win as DoneWindow) : null,
     sort: decodeSort(read(KEY.sort)),
@@ -143,8 +155,7 @@ export function resolveBoardParams(params: BoardParams, defaults: BoardDefaults)
       query: params.query,
       workspaceIds: params.workspaceIds,
       providers: params.providers,
-      labels: params.labels,
-      ...hostsParam(params.hosts ?? []),
+      labels: canonicalizeLabels(params.labels),
       hideSubtasks: params.hideSubtasks ?? defaults.hideSubtasks,
     },
     doneWindow: params.doneWindow ?? defaults.doneWindow,
@@ -153,8 +164,8 @@ export function resolveBoardParams(params: BoardParams, defaults: BoardDefaults)
 
 /**
  * The filter badge on the phone More button, the tablet Filters button, and
- * the desktop sheet's Filters button: one per selected workspace, agent,
- * label and host, and one for a search. The done window and subtask visibility have
+ * the desktop sheet's Filters button: one per selected host, workspace,
+ * agent and label, and one for a search. The done window and subtask visibility have
  * their own controls and do not contribute.
  */
 export function activeFilterCount(params: BoardParams, defaults: BoardDefaults): number {
@@ -163,13 +174,40 @@ export function activeFilterCount(params: BoardParams, defaults: BoardDefaults):
     filters.workspaceIds.length +
     filters.providers.length +
     filters.labels.length +
-    (filters.hosts?.length ?? 0) +
+    params.hosts.length +
     (filters.query.trim() ? 1 : 0)
   );
 }
 
+/**
+ * The host filter's picks that are configured hosts, in `params.hosts`'
+ * order: a pick whose host was taken off Paseo's configuration drops out, and
+ * both all and none mean no restriction. Empty while the board cannot
+ * show other hosts (`available` false).
+ */
+export function pickedHosts(picks: readonly string[], configured: readonly string[], available: boolean): string[] {
+  if (!available || configured.every((id) => picks.includes(id))) return [];
+  return picks.filter((id) => configured.includes(id));
+}
+
+/** `pickedHosts` as `filterLanes` takes it: null (every host) with no pick. */
+export function hostScope(picked: readonly string[], ownId: string): HostScope | null {
+  return picked.length === 0 ? null : { own: picked.includes(ownId), remote: picked.filter((id) => id !== ownId) };
+}
+
 export function toggleItem(list: readonly string[], item: string): string[] {
   return list.includes(item) ? list.filter((value) => value !== item) : [...list, item];
+}
+
+/** Toggle a label pick by daemon key so a renamed-case pick clears instead of duplicating, and drop blanks/duplicates. */
+export function toggleLabelItem(list: readonly string[], item: string): string[] {
+  const clean = canonicalizeLabels(list);
+  const name = normalizeLabelName(item);
+  const key = name.toLowerCase();
+  if (!key) return clean;
+  return clean.some((value) => labelKey(value) === key)
+    ? clean.filter((value) => labelKey(value) !== key)
+    : [...clean, name];
 }
 
 /**
@@ -233,20 +271,29 @@ const clearRequests = new Map<string, number>();
 
 // A route can be restored long after a tap. Keep the target in memory and
 // consume it only when the matching route reaches the board on the same host.
-const openRequests = new Map<string, { token: string; agentId: string }>();
+export interface BoardOpenTarget {
+  agentId: string;
+  /** Another host's server id when opening a remote task; absent for the board's own host. */
+  serverId?: string;
+}
+const openRequests = new Map<string, { token: string; target: BoardOpenTarget }>();
 let nextOpenRequest = 0;
 
-export function requestBoardOpen(hostId: string, agentId: string): string {
+export function requestBoardOpen(hostId: string, agentId: string, serverId?: string): string {
   const token = `${Date.now()}-${++nextOpenRequest}`;
-  openRequests.set(hostId, { token, agentId });
+  openRequests.set(hostId, { token, target: serverId ? { agentId, serverId } : { agentId } });
   return token;
 }
 
 export function consumeBoardOpen(hostId: string, token: string | undefined): string | undefined {
+  return consumeBoardOpenTarget(hostId, token)?.agentId;
+}
+
+export function consumeBoardOpenTarget(hostId: string, token: string | undefined): BoardOpenTarget | undefined {
   const request = openRequests.get(hostId);
   if (!request || request.token !== token) return undefined;
   openRequests.delete(hostId);
-  return request.agentId;
+  return request.target;
 }
 
 /**

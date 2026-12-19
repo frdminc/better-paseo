@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { PaseoAgentTimelineEvent, PaseoAgentTimelineHandle, PaseoApi } from "../paseo-types";
 import type { PluginHookEvents, PluginServerContext, PluginSettings } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { DEFAULT_TITLE_PROMPT, TITLE_GENERATION_SETTINGS, TITLE_HELPER_LABEL, TITLE_HELPER_PURPOSE, titleGenerationSettingsSchema, titleLanguageRpc, titleModelsRpc, titleUndoRpc, titleUpdateRpc, type TitleUpdateState } from "../../shared/title-generation";
+import { TITLE_GENERATION_SETTINGS, TITLE_HELPER_LABEL, TITLE_HELPER_PURPOSE, titleGenerationSettingsSchema, titleLanguageRpc, titleModelsRpc, titleUndoRpc, titleUpdateRpc, type TitleUpdateState } from "../../shared/title-generation";
 import { resolveHelperRestrictions, restrictedHelperConfig, runRestrictedHelper } from "../helper-restrictions";
 import { pluginDataDir } from "../plugin-data";
 import { taskIssueError, taskUpdateIssue } from "./availability";
@@ -29,6 +29,9 @@ interface Dependencies {
  * archived lane); the card first finishes typing the title out in place.
  */
 export const TITLE_SAVE_DELAY_MS = 1000;
+/** Polling budget for the first prompt to land after `agent.turn.before`. */
+const FIRST_PROMPT_POLL_INTERVAL_MS = 250;
+const FIRST_PROMPT_POLL_ATTEMPTS = 20;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** A round starts with a user message and includes every assistant reply until the next user message. */
@@ -107,7 +110,8 @@ export function createTitleGenerator(deps: Dependencies) {
   /** Agents being checked or already given an automatic title in this process: one try each. */
   const checking = new Set<string>();
   const attempted = new Set<string>();
-  let language: "en" | "zh" | undefined;
+  /** Agents whose first-prompt poll already ran to completion without finding a prompt. */
+  const pollExhausted = new Set<string>();
 
   async function generate(agentId: string, paseo: PaseoApi, stream: (update: { text?: string; helperId: string }) => void, mode: "apply" | "preview", keepTitle?: string, firstPrompt?: string): Promise<{ title: string; previousTitle?: string }> {
     if (!deps.canRename()) throw new Error("This host cannot update agent titles.");
@@ -192,10 +196,7 @@ export function createTitleGenerator(deps: Dependencies) {
       } catch {
         // Without a live timeline the title lands whole when the turn ends.
       }
-      const prompt = language && config.prompt === DEFAULT_TITLE_PROMPT
-        ? config.prompt.replace("Use the language of the first user message.", `Prefer ${language === "zh" ? "Chinese" : "English"}, the user's interface language.`)
-        : language ? `Prefer ${language === "zh" ? "Chinese" : "English"}, the user's interface language, unless the following custom instructions specify a language.\n\n${config.prompt}` : config.prompt;
-      const helperPrompt = `${prompt}\n\n${JSON.stringify({ messages })}`;
+      const helperPrompt = `${config.prompt}\n\n${JSON.stringify({ messages })}`;
       const result = restrictions
         ? await runRestrictedHelper(helper, helperPrompt, 60_000)
         : await helper.run(helperPrompt, { timeoutMs: 60_000 });
@@ -261,7 +262,6 @@ export function createTitleGenerator(deps: Dependencies) {
   }
 
   return {
-    setLanguage(next: "en" | "zh") { language = next; },
     async undo(input: { agentId: string; title: string; previousTitle: string }, paseo: PaseoApi) {
       const current = await paseo.agents.ref(input.agentId).refresh();
       const issue = await taskUpdateIssue(current, paseo);
@@ -282,11 +282,38 @@ export function createTitleGenerator(deps: Dependencies) {
       try {
         const settings = await deps.settings.read();
         if (settings.status !== "ready" || !settings.values.afterFirstReply || !deps.canRename()) return false;
+        const wait = deps.delay ?? sleep;
         const source = paseo.agents.ref(agent.id);
-        const snapshot = await source.refresh();
+        let snapshot = await source.refresh();
         if (!snapshot || snapshot.agent.labels?.[TITLE_HELPER_LABEL]) return false;
-        const prompt = await readFirstPrompt(source.timeline);
+        let prompt: { text: string; turnId?: string } | null = null;
+        try {
+          prompt = await readFirstPrompt(source.timeline);
+        } catch {
+          // Transient read error on initial check; fall through to bounded polling.
+        }
+        // The daemon emits `agent.turn.before` before persisting the submitted
+        // `user_message` in the background; wait briefly for that row to land.
+        let polled = false;
+        if (!prompt && !pollExhausted.has(agent.id)) {
+          for (let attempt = 0; attempt < FIRST_PROMPT_POLL_ATTEMPTS && !prompt; attempt++) {
+            polled = true;
+            await wait(FIRST_PROMPT_POLL_INTERVAL_MS);
+            try {
+              prompt = await readFirstPrompt(source.timeline);
+            } catch {
+              // Keep polling on transient read failures.
+            }
+          }
+          if (!prompt) pollExhausted.add(agent.id);
+        }
         if (!prompt || prompt.turnId !== turnId) return false;
+        if (polled) {
+          const currentSettings = await deps.settings.read();
+          if (currentSettings.status !== "ready" || !currentSettings.values.afterFirstReply || !deps.canRename()) return false;
+          snapshot = await source.refresh();
+          if (!snapshot || snapshot.agent.labels?.[TITLE_HELPER_LABEL]) return false;
+        }
         const title = snapshot.agent.title ?? "";
         if (title.trim() && title.trim() !== provisionalTitle(prompt.text)) return false;
         attempted.add(agent.id);
@@ -303,7 +330,8 @@ export function createTitleGenerator(deps: Dependencies) {
 export function registerTitleGeneration(server: PluginServerContext, rename: Dependencies["rename"], canRename: Dependencies["canRename"], deleteHelper: Dependencies["deleteHelper"]) {
   const settings = server.registerSettings(TITLE_GENERATION_SETTINGS);
   const generator = createTitleGenerator({ settings, rename, canRename, deleteHelper, directory: join(pluginDataDir(), "title-helper") });
-  server.handle(titleLanguageRpc, ({ language }) => { generator.setLanguage(language); return { ok: true as const }; });
+  // Older clients still report their UI locale. It must not override other sessions.
+  server.handle(titleLanguageRpc, () => ({ ok: true as const }));
   server.handle(titleUpdateRpc, (input, { paseo }) => generator.request(input, paseo));
   server.handle(titleUndoRpc, (input, { paseo }) => generator.undo(input, paseo));
   // Not awaited: the title takes longer than the host's 30-second hook limit.

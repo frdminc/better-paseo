@@ -3,16 +3,30 @@ import TestRenderer, { act } from "react-test-renderer";
 import { vi } from "vitest";
 import "./helpers/quiet-renderer";
 vi.mock("react-native", () => import("./helpers/rn-mock"));
-vi.mock("@getpaseo/plugin/client/ui", () => ({ Icon: (props: unknown) => React.createElement("Icon", props as never), useToast: () => ({ show() {}, error() {} }) }));
+const mockedAgentWorkspaces: Record<string, string | null> = { a1: "w1" };
+const agentRead = vi.fn();
+const toast = { show: vi.fn(), error: vi.fn() };
+vi.mock("@getpaseo/plugin/client", () => ({
+  useAgent: (agentId: string, select: (agent: { id: string; workspaceId: string | null }) => unknown) => {
+    agentRead(agentId);
+    return select({ id: agentId, workspaceId: mockedAgentWorkspaces[agentId] ?? null });
+  },
+}));
+vi.mock("@getpaseo/plugin/client/ui", () => ({
+  ComposerPill: (props: unknown) => React.createElement("ComposerPill", props as never),
+  Icon: (props: unknown) => React.createElement("Icon", props as never),
+  useToast: () => toast,
+}));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import { afterEach, describe, expect, it } from "vitest";
 import { StyleSheet } from "react-native";
 import { MENU } from "../../client/ui/menu/menu-model";
-import type { PluginButton, PluginComposerPillContribution } from "@getpaseo/plugin/client";
+import type { PluginButton, PluginComposerPillContribution, PluginPopoverProps } from "@getpaseo/plugin/client";
 import {
   AGENT_PILL_PAGE,
   createTimelineLevelControl,
   installTimelineLevelControl,
+  legacyPillRequest,
   parseTimelineLevelArgument,
   setTimelineLevelToast,
   timelineLevelButton,
@@ -126,6 +140,83 @@ function menuItems(button: PluginButton, close = () => {}, compact = false) {
 
 afterEach(() => {
   resetEnhancerPreferences();
+  setTimelineLevelToast(null);
+  vi.clearAllMocks();
+});
+
+describe("declarative agent steps pill", () => {
+  type Item = { id: string; title: string; Component: React.ComponentType<{ openPopover(content: React.ComponentType<PluginPopoverProps>): void }> };
+
+  function itemClient() {
+    const items = new Set<Item>();
+    const addComposerPillItem = vi.fn((item: Item) => {
+      items.add(item);
+      return () => { items.delete(item); };
+    });
+    return { ...fakeClient(), paseo: fakePaseo([{ id: "a1", workspaceId: "w1" }]), items, addComposerPillItem };
+  }
+
+  it.each([false, true])("uses one registration without seeding or reading agents (preload=%s)", (preloadPills) => {
+    updateEnhancerPreferences({ language: "en" });
+    const client = itemClient();
+    const remove = installTimelineLevelControl(client as never, { preloadPills });
+    expect(client.paseo.calls).toEqual([]);
+    expect(client.items.size).toBe(1);
+    expect(legacyPillRequest("a1")).toBeNull();
+    const [item] = client.items;
+    expect(item).toMatchObject({ id: "better-paseo-timeline-level", title: "Agent steps" });
+    const openPopover = vi.fn();
+    const command = client.commands.find((entry) => entry.name === "bp-timeline")!;
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(React.createElement(item!.Component, { openPopover })); });
+    const pill = () => renderer.root.findByType("ComposerPill" as never).props;
+    expect(pill()).toMatchObject({ label: "Standard", title: "Agent steps", icon: "ListCollapse" });
+    const first = pill();
+    act(() => updateEnhancerPreferences({ chatEnabled: false }));
+    expect(pill()).toBe(first);
+    act(() => command.onSubmit({ args: "3", agent: { id: "a1", workspaceId: "w1" } } as never));
+    expect(pill().label).toBe("Detailed");
+    expect(toast.show).toHaveBeenCalledWith("Agent steps: Detailed");
+    command.onSubmit({ args: "0", agent: { id: "a1", workspaceId: "w1" } } as never);
+    expect(toast.error).toHaveBeenCalledWith("/bp-timeline 1 simple | 2 standard | 3 detailed");
+    expect(client.pills).toEqual([]);
+    expect(client.addComposerPillItem).toHaveBeenCalledTimes(1);
+    expect(agentRead).not.toHaveBeenCalled();
+    act(() => renderer.unmount());
+    updateEnhancerPreferences({ language: "zh" });
+    expect([...client.items].map((item) => item.title)).toEqual(["工作过程"]);
+    remove();
+    expect(client.items.size).toBe(0);
+    expect(command.removed).toBe(true);
+    updateEnhancerPreferences({ language: "en" });
+    expect(client.items.size).toBe(0);
+  });
+
+  it("opens the same menu from an empty chat and confirms changes without a timeline row", () => {
+    updateEnhancerPreferences({ language: "zh" });
+    const client = itemClient();
+    const remove = installTimelineLevelControl(client as never);
+    const [item] = client.items;
+    expect(item).toBeDefined();
+    const openPopover = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(React.createElement(item!.Component, { openPopover })); });
+    const pill = () => renderer.root.findByType("ComposerPill" as never).props;
+    pill().onPress();
+    const close = vi.fn();
+    const Content = openPopover.mock.calls[0]![0];
+    let menu!: TestRenderer.ReactTestRenderer;
+    act(() => { menu = TestRenderer.create(React.createElement(Content, { theme: MENU_THEME, layout: { compact: true }, close })); });
+    const levels = menu.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityRole === "radio");
+    act(() => levels[0]!.props.onPress());
+    expect(close).toHaveBeenCalledOnce();
+    expect(pill().label).toBe("简洁");
+    expect(toast.show).toHaveBeenCalledWith("工作过程：简洁");
+    menu.root.findByProps({ accessibilityLabel: "聊天设置" }).props.onPress();
+    expect(client.opened).toEqual(["chat-presentation"]);
+    act(() => { renderer.unmount(); menu.unmount(); });
+    remove();
+  });
 });
 
 describe("timeline level pill", () => {
@@ -160,8 +251,8 @@ describe("timeline level pill", () => {
     expect(toggleStyle.height).toBeGreaterThanOrEqual(compact ? 44 : MENU.rowHeight);
     expect(toggleStyle.borderRadius).toBe(MENU.rowRadius);
     const menu = renderer.root.findAll((node) => String(node.type) === "View" && node.props.testID === "timeline-level-menu")[0]!;
-    // Wide: the host's 12 pt padding gives way to the menu's own insets.
-    expect(menu.props.style).toEqual(compact ? undefined : { margin: -12, paddingVertical: MENU.padV });
+    // Wide: the host hands popovers a raw canvas, so the menu adds only its own vertical padding without negative margins.
+    expect(menu.props.style).toEqual(compact ? undefined : { paddingVertical: MENU.padV });
     const children = menu.findAll((node) => String(node.type) === "Pressable" || (String(node.type) === "View" && node.props.testID === "chat-switch-divider"));
     const divider = children.find((node) => node.props.testID === "chat-switch-divider")!;
     expect(children.indexOf(divider)).toBeGreaterThan(children.indexOf(rows[2]!));
@@ -371,70 +462,74 @@ describe("/bp-timeline", () => {
 });
 
 describe("agent steps pills before the chat opens", () => {
-  it("gives the most recently updated agents a pill without waiting for a timeline row", async () => {
+  it("gives the most recently updated agents a pill via a one-shot list without opening a subscription", async () => {
     const paseo = fakePaseo([{ id: "a1", workspaceId: "w1" }, { id: "a2", workspaceId: "w2" }, { id: "a3" }]);
     const client = { ...fakeClient(), paseo };
-    const remove = installTimelineLevelControl(client as never);
+    const remove = installTimelineLevelControl(client as never, { preloadPills: true });
     await settle();
-    expect(paseo.calls).toEqual([{ filter: { includeBackground: true }, sort: [{ key: "updated_at", direction: "desc" }], page: { limit: AGENT_PILL_PAGE }, subscribe: {} }]);
-    // No workspace yet: the host cannot place the pill, so a later update or row asks.
+    expect(paseo.calls).toEqual([{ filter: { includeBackground: true }, sort: [{ key: "updated_at", direction: "desc" }], page: { limit: AGENT_PILL_PAGE } }]);
+    expect(paseo.observers).toHaveLength(0);
+    // No workspace yet: the host cannot place the pill, so a later timeline row or command asks.
     expect(client.pills.map((pill) => [pill.contribution.agentId, pill.contribution.workspaceId])).toEqual([["a1", "w1"], ["a2", "w2"]]);
-    remove();
-  });
-
-  it("adds a new agent's pill when the daemon reports it, once", async () => {
-    const paseo = fakePaseo([{ id: "a1", workspaceId: "w1" }]);
-    const client = { ...fakeClient(), paseo };
-    const remove = installTimelineLevelControl(client as never);
-    await settle();
-    const [observer] = paseo.observers;
-    observer!.update({ type: "agent_update", payload: { kind: "upsert", agent: { id: "a2", workspaceId: "w1", status: "initializing" } } });
-    observer!.update({ type: "agent_update", payload: { kind: "upsert", agent: { id: "a2", workspaceId: "w1", status: "running" } } });
-    observer!.update({ type: "agent_stream", payload: { agentId: "a3" } });
-    expect(client.pills.map((pill) => pill.contribution.agentId)).toEqual(["a1", "a2"]);
-    // A row and the slash command for an agent that already has its pill add none.
     const command = client.commands.find((entry) => entry.name === "bp-timeline")!;
-    command.onSubmit({ args: "3", agent: { id: "a2", workspaceId: "w1" } } as never);
+    command.onSubmit({ args: "3", agent: { id: "a2", workspaceId: "w2" } } as never);
     expect(client.pills).toHaveLength(2);
-    // The level change reaches the pills that went up early.
     for (const pill of client.pills) expect(pill.button.label).toBe("Detailed");
-    // An agent leaving the list keeps its pill.
-    observer!.update({ type: "agent_update", payload: { kind: "remove", agentId: "a1" } });
-    expect(client.pills.every((pill) => !pill.removed)).toBe(true);
     remove();
   });
 
-  it("picks up the agents of a fresh first page after a reconnect", async () => {
+  it("skips the upfront list on native clients by default and lets rows or /bp-timeline add pills on demand", async () => {
     const paseo = fakePaseo([{ id: "a1", workspaceId: "w1" }]);
     const client = { ...fakeClient(), paseo };
     const remove = installTimelineLevelControl(client as never);
     await settle();
-    paseo.observers[0]!.snapshot({ entries: [{ agent: { id: "a1", workspaceId: "w1" } }, { agent: { id: "a4", workspaceId: "w2" } }] });
-    expect(client.pills.map((pill) => pill.contribution.agentId)).toEqual(["a1", "a4"]);
+    expect(paseo.calls).toEqual([]);
+    expect(paseo.observers).toHaveLength(0);
+    expect(client.pills).toHaveLength(0);
+    const command = client.commands.find((entry) => entry.name === "bp-timeline")!;
+    command.onSubmit({ args: "2", agent: { id: "a1", workspaceId: "w1" } } as never);
+    expect(client.pills.map((pill) => pill.contribution.agentId)).toEqual(["a1"]);
     remove();
   });
 
-  it("releases the list and removes the pills on cleanup", async () => {
+  it("runs the one-shot preload on web clients by default without subscribing", async () => {
+    const holder = globalThis as Record<string, unknown>;
+    const previous = holder.__rnMockOS;
+    holder.__rnMockOS = "web";
+    try {
+      const paseo = fakePaseo([{ id: "a1", workspaceId: "w1" }]);
+      const client = { ...fakeClient(), paseo };
+      const remove = installTimelineLevelControl(client as never);
+      await settle();
+      expect(paseo.calls).toEqual([{ filter: { includeBackground: true }, sort: [{ key: "updated_at", direction: "desc" }], page: { limit: AGENT_PILL_PAGE } }]);
+      expect(paseo.observers).toHaveLength(0);
+      expect(client.pills.map((pill) => pill.contribution.agentId)).toEqual(["a1"]);
+      remove();
+    } finally {
+      if (previous === undefined) delete holder.__rnMockOS;
+      else holder.__rnMockOS = previous;
+    }
+  });
+
+  it("removes the pills on cleanup", async () => {
     const paseo = fakePaseo([{ id: "a1", workspaceId: "w1" }]);
     const client = { ...fakeClient(), paseo };
-    const remove = installTimelineLevelControl(client as never);
+    const remove = installTimelineLevelControl(client as never, { preloadPills: true });
     await settle();
     remove();
-    expect(paseo.released).toBe(1);
     expect(paseo.observers).toHaveLength(0);
     expect(client.pills[0]!.removed).toBe(true);
   });
 
-  it("releases a list that answers after cleanup, and adds no pill", async () => {
+  it("ignores a one-shot list that answers after cleanup, and adds no pill", async () => {
     const paseo = fakePaseo([{ id: "a1", workspaceId: "w1" }]);
     paseo.hold();
     const client = { ...fakeClient(), paseo };
-    const remove = installTimelineLevelControl(client as never);
+    const remove = installTimelineLevelControl(client as never, { preloadPills: true });
     await settle();
     remove();
     paseo.answer();
     await settle();
-    expect(paseo.released).toBe(1);
     expect(paseo.observers).toHaveLength(0);
     expect(client.pills).toHaveLength(0);
   });
@@ -442,9 +537,10 @@ describe("agent steps pills before the chat opens", () => {
   it("asks an older host for the list without background workspaces", async () => {
     const paseo = fakePaseo([{ id: "a1", workspaceId: "w1" }], [new Error("Update the host to use background workspaces.")]);
     const client = { ...fakeClient(), paseo };
-    const remove = installTimelineLevelControl(client as never);
+    const remove = installTimelineLevelControl(client as never, { preloadPills: true });
     await settle();
     expect(paseo.calls.map((call) => call.filter)).toEqual([{ includeBackground: true }, {}]);
+    expect(paseo.observers).toHaveLength(0);
     expect(client.pills.map((pill) => pill.contribution.agentId)).toEqual(["a1"]);
     remove();
   });
@@ -453,7 +549,7 @@ describe("agent steps pills before the chat opens", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const paseo = fakePaseo([{ id: "a1", workspaceId: "w1" }], [new Error("socket closed")]);
     const client = { ...fakeClient(), paseo };
-    const remove = installTimelineLevelControl(client as never);
+    const remove = installTimelineLevelControl(client as never, { preloadPills: true });
     await settle();
     expect(paseo.calls).toHaveLength(1);
     expect(client.pills).toHaveLength(0);
@@ -463,5 +559,20 @@ describe("agent steps pills before the chat opens", () => {
     expect(client.pills.map((pill) => pill.contribution.agentId)).toEqual(["a1"]);
     remove();
     warn.mockRestore();
+  });
+
+  it("adds a pill lazily from a timeline row when upfront preload is disabled (native)", async () => {
+    const paseo = fakePaseo([{ id: "a1", workspaceId: "w1" }]);
+    const client = { ...fakeClient(), paseo };
+    const remove = installTimelineLevelControl(client as never, { preloadPills: false });
+    await settle();
+    expect(paseo.calls).toEqual([]);
+    expect(client.pills).toHaveLength(0);
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(legacyPillRequest("a1")!); });
+    expect(agentRead).toHaveBeenCalledWith("a1");
+    expect(client.pills.map((pill) => pill.contribution.agentId)).toEqual(["a1"]);
+    act(() => renderer.unmount());
+    remove();
   });
 });

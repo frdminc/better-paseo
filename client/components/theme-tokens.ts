@@ -11,7 +11,7 @@ import {
   DEFAULT_WEB_MONO_STACK,
   NATIVE_DEFAULT_MONO,
   interfaceFamily,
-  readHostTypography,
+  needsHostAppearance,
   resolveTypography,
   type Typography,
   type TypographyPlatform,
@@ -121,6 +121,12 @@ export interface ExtendedThemeTokens {
    */
   textSelection: string;
   /**
+   * A whole block picked at once: a double-tapped block, or the block a
+   * right-click menu acts on. The same blue as `textSelection`, half as strong,
+   * because it covers a whole reply rather than a few words.
+   */
+  blockSelection: string;
+  /**
    * The same blue, opaque, for iOS native text: UIKit takes the tint and draws
    * its own translucent highlight from it, and the handles in the full tint.
    */
@@ -130,6 +136,8 @@ export interface ExtendedThemeTokens {
    * never reads as the accent (green in some themes) or as running state.
    */
   link: string;
+  /** Host accent adjusted for legibility as file-path text on the code surface. */
+  codePath: string;
   /**
    * Inline code where it cannot have a fill (iOS, Android): the colour picked
    * in the settings, an opaque dark grey by default. See `inlineCodeColor`.
@@ -166,6 +174,8 @@ export interface ExtendedThemeTokens {
    * colours; see `rowTone` in `disclosure-header.tsx`.
    */
   row: {
+    /** Alternating rows in previews, work steps and tables. */
+    stripe: string;
     /** Translucent highlight over both plain and striped row backgrounds. */
     hover: string;
     /** Command, path, verb: `foregroundMuted`. */
@@ -301,9 +311,23 @@ export function mix(from: string, to: string, t: number): string {
   return `#${channel(a.r, b.r)}${channel(a.g, b.g)}${channel(a.b, b.b)}`;
 }
 
+/** Interpolate in premultiplied sRGB so a translucent host border stays light over any surface. */
+export function mixBorder(border: string, tint: string, t: number): string {
+  const a = parseColor(border);
+  const b = parseColor(tint);
+  if (!a || !b || (a.a === 1 && b.a === 1)) return mix(border, tint, t);
+  const left = a.a * (1 - t);
+  const right = b.a * t;
+  const alpha = left + right;
+  if (!alpha) return "transparent";
+  const channel = (x: number, y: number) => Math.round((x * left + y * right) / alpha);
+  return `rgba(${channel(a.r, b.r)}, ${channel(a.g, b.g)}, ${channel(a.b, b.b)}, ${Number(alpha.toFixed(3))})`;
+}
+
 /** Prose link blue on a light and a dark surface. */
 const LINK_BLUE_LIGHT = "#2F5FB3";
 const LINK_BLUE_DARK = "#7AA7F5";
+export const DARK_FAVICON_PLATE = "#B4B8BD";
 
 /** Selected text's blue: #1C76F2, at 0.2 over white #D2E4FC. */
 const TEXT_SELECTION_BLUE = "#1C76F2";
@@ -314,6 +338,11 @@ const TEXT_SELECTION_BLUE = "#1C76F2";
  */
 export function textSelectionFill(colors: Pick<PluginTheme["colors"], "surface0">): string {
   return withAlpha(TEXT_SELECTION_BLUE, isDarkSurface(colors.surface0) ? 0.3 : 0.2);
+}
+
+/** `blockSelection` for a surface: about half of `textSelectionFill`. */
+export function blockSelectionFill(colors: Pick<PluginTheme["colors"], "surface0">): string {
+  return withAlpha(TEXT_SELECTION_BLUE, isDarkSurface(colors.surface0) ? 0.16 : 0.1);
 }
 
 function isDarkSurface(color: string): boolean {
@@ -389,8 +418,10 @@ export function buildThemeTokens(
     accentForeground: colors.accentForeground,
     accentBg: withAlpha(accent, isDark ? 0.14 : 0.1),
     textSelection: textSelectionFill(colors),
+    blockSelection: blockSelectionFill(colors),
     textSelectionTint: TEXT_SELECTION_BLUE,
     link: isDark ? LINK_BLUE_DARK : LINK_BLUE_LIGHT,
+    codePath: mix(colors.accent, fg, 0.45),
     codeInline: inlineCodeColor(preferences.inlineCodeColor, fg, colors.surface0, isDark),
     // The host draws its own prompt bubble on its most raised surface; surface2
     // is the most raised one a plugin is given.
@@ -415,6 +446,7 @@ export function buildThemeTokens(
     borderSubtle,
 
     row: {
+      stripe: withAlpha(fg, isDark ? 0.045 : 0.04),
       hover: withAlpha(fg, isDark ? 0.08 : 0.06),
       target: colors.foregroundMuted,
       targetActive: mix(colors.foregroundMuted, fg, 0.5),
@@ -475,11 +507,7 @@ export function useThemeTokens(
 ): ExtendedThemeTokens {
   const key = themeKey(theme);
   const resolvedPlatform = platform ?? STATIC_PLATFORM;
-  // Plan D10 level 2: Paseo's Appearance settings, while the host shares no
-  // typography. Web reads localStorage; iOS and Android read AsyncStorage.
-  // The value keeps its identity until it changes. H1 takes precedence and
-  // the hook stops reading.
-  const appearance = useHostAppearance(readHostTypography(theme) === null, theme);
+  const appearance = useHostAppearance(needsHostAppearance(theme, resolvedPlatform), theme);
   // The drawer's pinch zoom is no part of the tokens: saving it must not
   // restyle every row of the timeline.
   const drawn = useRef(preferences);
@@ -500,7 +528,7 @@ export function useThemeTokens(
 
 function sameButZoom(a: EnhancerPreferences, b: EnhancerPreferences): boolean {
   for (const key of Object.keys(b) as Array<keyof EnhancerPreferences>) {
-    if (key !== "detailsFontSize" && a[key] !== b[key]) return false;
+    if (key !== "detailsZoomPercent" && a[key] !== b[key]) return false;
   }
   return Object.keys(a).length === Object.keys(b).length;
 }

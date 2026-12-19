@@ -9,7 +9,8 @@ import { PreviewLines } from "../ui/preview-lines";
 import { PreviewChromeContext, usePreviewPanel } from "../ui/hover-preview";
 import { DetailsShellContext } from "../details/contracts";
 import { blockProseBase } from "../ui/tokens/typography";
-import { mix, radiusV2, space, withAlpha, type ExtendedThemeTokens } from "./theme-tokens";
+import { mixBorder, radiusV2, space, withAlpha, type ExtendedThemeTokens } from "./theme-tokens";
+import { fadeGradientStyle } from "../ui/fade-gradient";
 import { useCopy } from "../ui/use-copy";
 import { useHover } from "../ui/use-hover";
 import { useInputCapabilities } from "../ui/use-input-capabilities";
@@ -166,7 +167,6 @@ export function AgentNote({ text, tokens, testID }: { text: string; tokens: Exte
 
 const FOLD_HEIGHT = 200;
 const FADE_HEIGHT = 48;
-const FADE_STEPS = 8;
 
 /**
  * Markdown the card is about. Inline, a long body folds to 200px under a fade
@@ -181,16 +181,18 @@ export function AgentMarkdown({ text, tokens, mobile, raw = false, testID, codex
   const [open, setOpen] = useState(false);
   const folded = foldable && !open;
   const surface = tokens.row.outputBg;
-  const content = raw ? <PreviewLines text={text} lines={lines} tokens={tokens} style={{ color: tokens.foreground,
-    fontFamily: tokens.fontMono, fontSize: tokens.typography.mono.size, lineHeight: tokens.typography.mono.lineHeight }} /> :
+  const rawStyle = useMemo(() => ({
+    color: tokens.foreground,
+    fontFamily: tokens.fontMono,
+    fontSize: tokens.typography.mono.size,
+    lineHeight: tokens.typography.mono.lineHeight,
+  }), [tokens.foreground, tokens.fontMono, tokens.typography.mono.size, tokens.typography.mono.lineHeight]);
+  const content = raw ? <PreviewLines text={text} lines={lines} tokens={tokens} style={rawStyle} /> :
     <MarkdownView text={text} codexDirectives={codexDirectives} tokens={tokens} variant="document" compact={mobile} size={blockProseBase(tokens.typography)} />;
   return <View testID={testID}>
     <View testID={folded ? "agent-body-folded" : undefined} style={folded ? styles.folded : undefined}>
       {content}
-      {folded ? <View pointerEvents="none" style={styles.fade}>
-        {Array.from({ length: FADE_STEPS }, (_, step) => <View key={step}
-          style={{ flex: 1, backgroundColor: withAlpha(surface, (step + 1) / FADE_STEPS) }} />)}
-      </View> : null}
+      {folded ? <View testID="agent-body-fade" pointerEvents="none" style={[styles.fade, fadeGradientStyle(surface, "to bottom")]} /> : null}
     </View>
     {foldable ? <Pressable testID="agent-body-toggle" accessibilityRole="button" hitSlop={mobile ? 8 : 4}
       onPress={() => setOpen((value) => !value)} style={[styles.toggle, { minHeight: mobile ? 36 : 24 }]}>
@@ -203,7 +205,7 @@ export function AgentMarkdown({ text, tokens, mobile, raw = false, testID, codex
 
 /** The permission block's frame: warning mixed into the border (design 5.3). */
 export function permissionBorder(tokens: ExtendedThemeTokens): string {
-  return mix(tokens.border, tokens.warning, 0.45);
+  return mixBorder(tokens.border, tokens.warning, 0.45);
 }
 
 /** Inline code-like line: a command or a request ID. */

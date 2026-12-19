@@ -1,6 +1,7 @@
+import { pluginRoot } from "./components/focus-ring";
 import React from "react";
 import { View } from "react-native";
-import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
+import type { PluginPopoverProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { updateEnhancerPreferences, useEnhancerPreferences, type TimelineLevel } from "./preferences";
 import { SwitchTrack } from "./ui/switch-track";
@@ -10,21 +11,21 @@ import { MENU, menuChrome, type MenuItem } from "./ui/menu/menu-model";
 import { TaskText as Text, TasksTypography, HOST_FONT as F, taskControlHeight, useTasksFontScale } from "./tasks/typography";
 import { TIMELINE_LEVEL_ICONS, TIMELINE_LEVELS, timelineLevelStrings } from "./timeline-level-control";
 
-/** The space the host's popover puts around its content. */
-const HOST_POPOVER_INSET = 12;
 /** A finger's row on phones. */
 const TOUCH_ROW = 44;
+
+type LevelMenuProps = Pick<PluginPopoverProps, "theme" | "layout" | "close"> & { select(level: TimelineLevel): void; openSettings(): void };
 
 /**
  * The timeline level pill's menu. The host draws the popover; its rows are
  * the plugin's one menu row (`ui/menu/cascade-menu.tsx`), as a task card's
  * or a timeline row's menu draws them.
  */
-export function TimelineLevelMenu(props: PluginButtonContentProps & { select(level: TimelineLevel): void; openSettings(): void }) {
+export function TimelineLevelMenu(props: LevelMenuProps) {
   return <TasksTypography theme={props.theme}><LevelMenu {...props} /></TasksTypography>;
 }
 
-function LevelMenu(props: PluginButtonContentProps & { select(level: TimelineLevel): void; openSettings(): void }) {
+function LevelMenu(props: LevelMenuProps) {
   const preferences = useEnhancerPreferences();
   const text = timelineLevelStrings(preferences);
   const theme = props.theme as PluginTheme;
@@ -53,8 +54,8 @@ function LevelMenu(props: PluginButtonContentProps & { select(level: TimelineLev
   const title = compact ? null : <MenuGroupTitle title={text.title} theme={theme} />;
   const levelRows = preferences.chatEnabled ? <>{title}{levels}<View testID="chat-switch-divider"><MenuSeparator color={border} /></View></> : null;
   return (
-    // Wide, the host's popover pads its content; the rows keep the plugin menu's own inset instead.
-    <View testID="timeline-level-menu" style={compact ? undefined : { margin: -HOST_POPOVER_INSET, paddingVertical: MENU.padV }}>
+    // Paseo 0.20 hands plugin popovers a raw canvas with no host padding; keep the menu's own vertical inset.
+    <View {...pluginRoot} testID="timeline-level-menu" style={compact ? undefined : { paddingVertical: MENU.padV }}>
       {levelRows}
       {chatRow}
       {settings}
