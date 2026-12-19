@@ -1,5 +1,8 @@
-import { SHEET_EDGE, SHEET_SURFACE_INSET, sheetIconRowInset } from "../../ui/tokens/sheet";
+import { pluginRoot } from "../../components/focus-ring";
+import { SHEET_DETAIL_CARD_INSET, SHEET_EDGE, sheetIconRowInset } from "../../ui/tokens/sheet";
 import { PreferenceSyncSlot } from "../../state/preference-sync-slot";
+import { selectionWithoutComposer } from "../../components/selection-actions";
+import { SidebarFilePanel } from "../../details/file-preview";
 import { TranslationSettingsParentCloseContext } from "../../translation/navigation";
 import { UPDATE_INDICATOR_COLOR } from "../../ui/update-indicator";
 import { HoverControl } from "../hover-control";
@@ -20,14 +23,17 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { TaskText as Text, HOST_FONT as F, HOST_LINE, TasksTypography, taskControlHeight } from "../typography";
 import { EdgeActionBar, StatusIcon, TaskDetailCards, createDetailChrome, requestInSection, taskTokens, type CardCallbacks } from "../cards";
+import { BoardTips } from "../cards/card-hints";
 import { cardStrings } from "../cards/strings";
 import { ActionPressable } from "../cards/action-pressable";
-import { LANE_STATUS, isHistoryLane, turnRunning, type LaneId, type LaneModel, type TaskCard } from "../model";
+import { LANE_STATUS, hostKeyOf, isHistoryLane, remoteCard, searchMessageKey, taskKey, turnRunning, type TaskHost, type LaneId, type LaneModel, type TaskCard } from "../model";
+
 import { activeStopChildren } from "../actions/stop-targets";
 import { useReducedMotion } from "../../ui/use-reduced-motion";
 import { holdHostGestures } from "../../ui/hold-host-gestures";
 import { findHostHorizontalScroll } from "../../ui/host-horizontal-scroll";
 import { HAIRLINE, MOTION, boardPalette } from "./board-style";
+import { selectedCard, selectionReady, useSelectionGone } from "./selected-card";
 import { BoardEmptyState } from "./empty-state";
 import { BoardNoticeBanner, CardCell, HoverPressable, NewCardsDot, NewCardsPill, RollingCount, RoundButton, LaneFilterHint, LoadMoreRow, SkeletonCard, WindowSegments, laneHue, useBreathing, useFreshIds } from "./board-parts";
 import { liftStyle, surfaceLift } from "../cards/surface-lift";
@@ -43,8 +49,9 @@ import { SearchCoverageItems } from "./search-coverage";
 import { SearchQueryChip } from "./filter-bar";
 import { PhoneSearch } from "./phone-search";
 import { defaultLane, laneAfter, swallowsTap, swipeStep, tabsOverflow, type TabBox } from "./navigation";
+import { useSidebarLane } from "./sidebar-lane";
 import { activeFilterCount, rememberLane, rememberedLane, rememberPhoneLaneOffset, rememberedPhoneLaneOffset, rememberPhoneTabsOffset, rememberedPhoneTabsOffset, resolveBoardParams } from "./params";
-import { sameDetailsBoard, useDetailReads, useParentTitle } from "./details-sidebar";
+import { sameDetailsBoard, useDetailChat, useDetailReads, useParentTitle } from "./details-sidebar";
 import { LANE_EMPTY_ICON, sortLabel } from "./strings";
 import { sortsLoadedOnly } from "./sort";
 import { findCard, type BoardController, type BoardLayoutHandlers } from "./use-board";
@@ -99,7 +106,7 @@ export function PhoneBoard(props: {
   const [sheet, setSheet] = useState<Sheet>(null);
   // Counted only while the sheet shows them: a filter pressed on the board does not count every card again.
   const filtersOpen = sheet?.kind === "filters";
-  const options = useMemo(() => (filtersOpen ? buildFilterOptions(tasks, board.params) : null), [filtersOpen, tasks, board.params]);
+  const options = useMemo(() => (filtersOpen ? buildFilterOptions(tasks, board.params, board.hosts.options) : null), [filtersOpen, tasks, board.params, board.hosts.options]);
   const updateAvailable = useUpdateIndicator(hostId, board.visible) && !!tasksSettingsOpener();
   const updateLabel = SETTINGS_STRINGS[useTasksLanguage()].versionBadge;
   const badge = activeFilterCount(board.params, board.defaults);
@@ -170,6 +177,8 @@ export function PhoneBoard(props: {
     },
     [board.lanes, chosen, laneOrder, hostId, reduced, enterOpacity, enterX, leaveOpacity, leaveX],
   );
+
+  useSidebarLane(hostId, board.visible, laneOrder, select);
 
   // Swipes. On iOS and Android the lanes are pages of a native horizontal
   // pager: its pan takes a horizontal drag at the platform's touch slop,
@@ -265,6 +274,7 @@ export function PhoneBoard(props: {
       titleUpdates: base.titleUpdates,
       onSearchPromptRetry: base.onSearchPromptRetry,
       onOpen: base.onOpen ? guard(base.onOpen) : undefined,
+      onFocusHost: base.onFocusHost ? guard(base.onFocusHost) : undefined,
       onReveal: guard(base.onReveal),
       // Absent without the host's CLI: a guarded no-op would still draw Stop on every card.
       onStop: base.onStop ? guard(base.onStop) : undefined,
@@ -277,7 +287,18 @@ export function PhoneBoard(props: {
       filterState: base.filterState,
       onPermission: guard(base.onPermission),
       // A tap shows the details sheet; the card's arrow still opens the tab.
-      onSelect: guard((card: TaskCard) => setSheet({ kind: "details", selection: selectionReducer(NO_SELECTION, { type: "click", id: card.id }), scrollBack: [] })),
+      onSelect: guard((card: TaskCard) =>
+        setSheet({
+          kind: "details",
+          selection: selectionReducer(NO_SELECTION, {
+            type: "click",
+            id: card.id,
+            host: hostKeyOf(card),
+            subagentParentId: card.subagent ? card.parent?.id ?? "" : null,
+          }),
+          scrollBack: [],
+        }),
+      ),
       onLongPress: () => {
         if (swallowsTap(swipedAt.current, Date.now())) return false;
         // A long press: the finger is still down.
@@ -292,30 +313,53 @@ export function PhoneBoard(props: {
 
   const listRef = useRef<NativeFlatList<TaskCard> | null>(null);
   const scrollToTop = useRef<(() => void) | null>(null);
+  const boardNow = useRef(board);
+  boardNow.current = board;
+  const laneNow = useRef(lane);
+  laneNow.current = lane;
   props.handlers.current = {
-    reveal(agentId) {
-      const location = findCard(board.lanes, agentId);
+    // `via`: the host of the card that asked; none for the board's own. Another host's or parent's same-id card is not the one asked for.
+    reveal(agentId, via, subagentParentId) {
+      const host = hostKeyOf({ host: via });
+      const location = findCard(board.lanes, agentId, host, subagentParentId);
       if (!location) {
-        if (tasks.byId.has(agentId)) board.toastMessage(strings.hiddenByFilters);
+        if (board.cardOn(agentId, host, subagentParentId)) board.toastMessage(strings.hiddenByFilters);
+        else if (via) tasks.resolveParent(agentId, via);
         else tasks.resolveParent(agentId);
         return;
       }
+      const from = lane;
       const switching = location.lane !== lane;
       if (switching) select(location.lane);
       setTimeout(
         () => {
+          // Where the task is once the lane shows, on its host and subagent scope: another task may have taken its id meanwhile.
+          const now = findCard(boardNow.current.lanes, agentId, host, subagentParentId);
+          // Gone, moved, or the user went to another lane meanwhile: the list on screen is not the task's.
+          // (The lane switch may not have drawn yet: still on the lane the reveal started from counts as on its way.)
+          if (!now || now.lane !== location.lane || (laneNow.current !== location.lane && laneNow.current !== from)) return;
           try {
-            listRef.current?.scrollToIndex({ index: location.index, viewPosition: 0, viewOffset: 12, animated: true });
+            listRef.current?.scrollToIndex({ index: now.index, viewPosition: 0, viewOffset: 12, animated: true });
           } catch {
             // Laid out later; the highlight still marks it.
           }
-          board.highlight(agentId);
+          boardNow.current.highlight(agentId, host, subagentParentId);
         },
         switching && !reduced ? MOTION.laneMs + 20 : 0,
       );
     },
     details(card, _preview, parent) {
-      setSheet({ kind: "details", selection: selectionReducer(NO_SELECTION, { type: "click", id: card.id, parent }), scrollBack: [] });
+      setSheet({
+        kind: "details",
+        selection: selectionReducer(NO_SELECTION, {
+          type: "click",
+          id: card.id,
+          host: hostKeyOf(card),
+          parent,
+          subagentParentId: card.subagent ? card.parent?.id ?? "" : null,
+        }),
+        scrollBack: [],
+      });
     },
   };
 
@@ -336,13 +380,26 @@ export function PhoneBoard(props: {
     [board, theme, callbacks],
   );
   const selection = sheet?.kind === "details" ? sheet.selection : NO_SELECTION;
-  const detailsCard = selection.id ? board.cardById(selection.id) : undefined;
-  const backId = selection.back[selection.back.length - 1]?.id;
-  const backCard = backId ? board.cardById(backId) : undefined;
+  // The task chosen, on its host: another host's same-id card is not it.
+  const detailsCard = selectedCard(board, selection);
+  const chat = useDetailChat(board, detailsCard, true);
+  const back = selection.back[selection.back.length - 1];
+  const backId = back?.id;
+  const backCard = back ? board.cardOn(back.id, back.host ?? null, back.subagentParentId ?? null) : undefined;
+  // A card that left the board (archived away, or its host reconnecting) closes the sheet: it opens again only when chosen again.
+  const detailsGone = useSelectionGone(detailsCard, selection, selectionReady(tasks, selection));
+  useEffect(() => {
+    if (detailsGone) setSheet((current) => (current?.kind === "details" ? null : current));
+  }, [detailsGone]);
   // The details' neighbours in their lane, for the sheet's stepper: the body itself draws again only for its card.
   const detailsList = detailsCard ? board.lanes[detailsCard.lane]?.cards ?? [] : [];
-  const detailsIndex = detailsCard ? detailsList.findIndex((item) => item.id === detailsCard.id) : -1;
-  const showDetails = useCallback((id: string) => setSheet({ kind: "details", selection: selectionReducer(NO_SELECTION, { type: "click", id }), scrollBack: [] }), []);
+  const detailsIndex = detailsCard ? detailsList.findIndex((item) => searchMessageKey(item) === searchMessageKey(detailsCard)) : -1;
+  // The stepper's neighbours are in the shown card's lane, each on its own host and subagent parent: a step shows the exact task its button was drawn for.
+  const showDetails = useCallback((id: string, host: string | null, subagentParentId?: string | null) => {
+    setSheet({ kind: "details", selection: selectionReducer(NO_SELECTION, { type: "click", id, host, subagentParentId }), scrollBack: [] });
+  }, []);
+  const previousCard = detailsList[detailsIndex - 1];
+  const nextCard = detailsList[detailsIndex + 1];
   const closeDetailsSheet = useCallback(() => setSheet(null), []);
   const navigateDetails = useCallback((action: DetailNavigation) => setSheet((current) => {
     if (current?.kind !== "details") return current;
@@ -354,9 +411,11 @@ export function PhoneBoard(props: {
   }), []);
   const openFromDetails = useMemo(() => {
     const onOpen = board.callbacks.onOpen;
-    return onOpen ? (agentId: string) => {
+    return onOpen ? (agentId: string, via?: TaskHost) => {
       setSheet(null);
-      onOpen(agentId);
+      // The host it runs on, when the details name one (a parent off the board, on the all-hosts board).
+      if (via) onOpen(agentId, via);
+      else onOpen(agentId);
     } : undefined;
   }, [board.callbacks.onOpen]);
   const warning = taskTokens(theme).status.warning;
@@ -569,7 +628,7 @@ export function PhoneBoard(props: {
               {leaving.cards.map((card) => (
                 <CardCell
                   board={board}
-                  key={card.id}
+                  key={searchMessageKey(card)}
                   card={card}
                   theme={theme}
                   compact
@@ -592,15 +651,23 @@ export function PhoneBoard(props: {
           </TasksTypography>
         </Modal.Content>
       </Modal>
-      <Modal title={strings.details} open={detailsCard !== undefined} onOpenChange={(open) => !open && setSheet(null)}>
+      {/* The host handles Escape on keydown. Leave the sheet up for the chat modal's Escape on keyup. */}
+      <Modal title={strings.details} open={detailsCard !== undefined} onOpenChange={(open) => {
+        if (!open && !(Platform.OS === "web" && chat.preview)) closeDetailsSheet();
+      }}>
         <DetailsSheetContent
+          chat={chat}
           card={detailsCard}
           board={board}
           theme={theme}
           index={detailsIndex}
           count={detailsList.length}
-          previousId={detailsList[detailsIndex - 1]?.id ?? null}
-          nextId={detailsList[detailsIndex + 1]?.id ?? null}
+          previousId={previousCard?.id ?? null}
+          previousHost={previousCard ? hostKeyOf(previousCard) : null}
+          previousSubagentParentId={previousCard?.subagent ? previousCard.parent?.id ?? "" : null}
+          nextId={nextCard?.id ?? null}
+          nextHost={nextCard ? hostKeyOf(nextCard) : null}
+          nextSubagentParentId={nextCard?.subagent ? nextCard.parent?.id ?? "" : null}
           onShow={showDetails}
           selection={selection}
           initialScroll={sheet?.kind === "details" ? sheet.initialScroll : undefined}
@@ -620,6 +687,7 @@ export function PhoneBoard(props: {
  * card scrolls; its actions stay pinned at the bottom, at thumb height.
  */
 interface DetailsSheetBodyProps {
+  chat: ReturnType<typeof useDetailChat>;
   card: TaskCard;
   board: BoardController;
   theme: PluginTheme;
@@ -627,13 +695,19 @@ interface DetailsSheetBodyProps {
   index: number;
   count: number;
   previousId: string | null;
+  /** The previous card's host (`hostKeyOf`), taken with its id when the stepper is drawn. */
+  previousHost: string | null;
+  previousSubagentParentId: string | null;
   nextId: string | null;
-  onShow(id: string): void;
+  nextHost: string | null;
+  nextSubagentParentId: string | null;
+  onShow(id: string, host: string | null, subagentParentId?: string | null): void;
   selection: SidebarSelection;
   initialScroll?: DetailScrollOffsets;
   backTitle?: string;
   navigate(action: DetailNavigation): void;
-  onOpen?(agentId: string): void;
+  /** `via`: the host of the card it was pressed on, for its parent: the parent runs there. */
+  onOpen?(agentId: string, via?: TaskHost): void;
   onCloseSheet(): void;
   edge: ReturnType<typeof createDetailChrome>;
   inlineFooter: boolean;
@@ -670,20 +744,25 @@ function DetailsSheetBodyView(props: DetailsSheetBodyProps) {
   const { card, board, theme, index } = props;
   const colors = theme.colors;
   useParentTitle(board, card);
-  const { firstPrompt, humanMessage, lastMessage, sessionTokens, questionContext, todo } = useDetailReads(board, card);
+  const { chat } = props;
+  const { firstPrompt, humanMessage, lastMessage, sessionTokens, questionContext, todo } = useDetailReads(board, card, chat.preview);
   const step = (delta: number) => {
     const next = delta < 0 ? props.previousId : props.nextId;
-    if (next) props.onShow(next);
+    if (next) props.onShow(next, delta < 0 ? props.previousHost : props.nextHost, delta < 0 ? props.previousSubagentParentId : props.nextSubagentParentId);
   };
-  const stopAvailable = !!board.callbacks.onStop && (card.stoppable || activeStopChildren(card).length > 0);
+  // Another host's card: Stop and the marks go through this plugin's server, which does not know it.
+  const local = !remoteCard(card);
+  const stopAvailable = local && !!board.callbacks.onStop && (card.stoppable || activeStopChildren(card).length > 0);
   const stop = stopAvailable ? { phase: board.stop.phase(card.id), onPress: () => board.callbacks.onStop?.(card, { withChildren: !card.stoppable }) } : null;
   const onPermission = (button: Parameters<NonNullable<typeof board.callbacks.onPermission>>[1]) => board.callbacks.onPermission?.(card, button);
   // Whether the card's content runs under the action bar: only the bar draws again when it changes.
   const noteEdge = useCallback((under: boolean) => props.edge.set({ headerUnderBar: under }), [props.edge]);
+  const bodyRef = useRef<View>(null);
+  const stepper = index >= 0 && props.count > 1;
   return (
-    <View style={{ flex: 1, minHeight: 0 }}>
+    <View {...pluginRoot} ref={bodyRef} style={{ flex: 1, minHeight: 0 }}>
       <PreferenceSyncSlot />
-      {index >= 0 && props.count > 1 ? (
+      {stepper ? (
         <View style={{ minHeight: 40, paddingHorizontal: sheetIconRowInset(SHEET_STEP), flexDirection: "row", alignItems: "center" }} testID="sheet-stepper">
           <SheetStep icon="ChevronLeft" label={board.strings.sidebar.previous} disabled={index <= 0} onPress={() => step(-1)} theme={theme} />
           <Text style={{ flex: 1, textAlign: "center", fontSize: F.sm, color: colors.foregroundMuted, fontVariant: ["tabular-nums"] }}>
@@ -692,12 +771,15 @@ function DetailsSheetBodyView(props: DetailsSheetBodyProps) {
           <SheetStep icon="ChevronRight" label={board.strings.sidebar.next} disabled={index >= props.count - 1} onPress={() => step(1)} theme={theme} />
         </View>
       ) : null}
-      {/* Keyed by the card: a jump to the parent or a step starts on its messages. */}
-      <View style={{ flex: 1, minHeight: 0, paddingHorizontal: SHEET_SURFACE_INSET, paddingTop: 4, paddingBottom: 12 }}>
+      {/* Keyed by the card: a jump to the parent or a step starts on its messages. The card stands 4 further in than other sheet surfaces, and 8 under the sheet's header; the stepper's 40-point row already leaves room, so 4 under it (2026-12-03). */}
+      <View {...selectionWithoutComposer} testID="sheet-card-frame" style={{ flex: 1, minHeight: 0, paddingHorizontal: SHEET_DETAIL_CARD_INSET, paddingTop: stepper ? 4 : 8, paddingBottom: 12 }}>
+        <SidebarFilePanel taskId={searchMessageKey(card)}>
         <TranslationSettingsParentCloseContext.Provider value={props.onCloseSheet}>
         <TaskDetailCards
-          key={card.id}
-          translationAgentId={card.subagent ? card.parent?.id : card.id}
+          key={searchMessageKey(card)}
+          chat={chat}
+          // Translation reads the agent on this plugin's server's daemon: not another host's.
+          translationAgentId={remoteCard(card) ? undefined : card.subagent ? card.parent?.id : card.id}
           searchQuery={board.params.query}
           card={card}
           theme={theme}
@@ -723,29 +805,33 @@ function DetailsSheetBodyView(props: DetailsSheetBodyProps) {
           permissionButtons={board.buttonsFor(card)}
           onPermission={onPermission}
           onJumpWithScroll={(id, offsets) => props.navigate({ type: "jump", id, offsets })}
-          titleUpdates={board.callbacks.titleUpdates}
+          titleUpdates={local && !card.subagent ? board.callbacks.titleUpdates : undefined}
           todo={todo}
           firstPrompt={firstPrompt}
           humanMessage={humanMessage}
           lastMessage={lastMessage}
           questionContext={questionContext}
           sessionTokens={sessionTokens}
-          unarchive={board.unarchive.available ? board.unarchive : null}
+          unarchive={board.unarchive.availableOn(card.host) ? board.unarchive : null}
           archive={board.archive}
-          markRead={board.read.available ? board.read : null}
-          markUnread={board.unread ?? null}
+          markRead={local && board.read.available ? board.read : null}
+          markUnread={local ? board.unread ?? null : null}
           onScrollEdge={noteEdge}
         />
         </TranslationSettingsParentCloseContext.Provider>
+        </SidebarFilePanel>
       </View>
       {props.inlineFooter && !requestInSection(card, board.buttonsFor(card)) ? <DetailsSheetFooter card={card} board={board} theme={theme} onOpen={props.onOpen} edge={props.edge} /> : null}
+      {Platform.OS === "web" ? <BoardTips root={bodyRef} theme={theme} color={colors.foreground} /> : null}
     </View>
   );
 }
 
 function DetailsSheetFooter(props: Pick<DetailsSheetBodyProps, "card" | "board" | "theme" | "onOpen" | "edge">) {
   const { card, board, theme } = props;
-  const stopAvailable = !!board.callbacks.onStop && (card.stoppable || activeStopChildren(card).length > 0);
+  // Another host's card: Stop and the marks go through this plugin's server, which does not know it.
+  const local = !remoteCard(card);
+  const stopAvailable = local && !!board.callbacks.onStop && (card.stoppable || activeStopChildren(card).length > 0);
   const stop = stopAvailable ? { phase: board.stop.phase(card.id), onPress: () => board.callbacks.onStop?.(card, { withChildren: !card.stoppable }) } : null;
   const onPermission = (button: Parameters<NonNullable<typeof board.callbacks.onPermission>>[1]) => board.callbacks.onPermission?.(card, button);
   return <EdgeActionBar
@@ -761,10 +847,10 @@ function DetailsSheetFooter(props: Pick<DetailsSheetBodyProps, "card" | "board" 
         stop={stop}
         permissionButtons={board.buttonsFor(card)}
         onPermission={onPermission}
-        unarchive={board.unarchive.available ? board.unarchive : null}
+        unarchive={board.unarchive.availableOn(card.host) ? board.unarchive : null}
         archive={board.archive}
-        markRead={board.read.available ? board.read : null}
-        markUnread={board.unread ?? null}
+        markRead={local && board.read.available ? board.read : null}
+        markUnread={local ? board.unread ?? null : null}
       />;
 }
 
@@ -954,7 +1040,7 @@ const PhoneLane = memo(function PhoneLane(props: {
   const count = lane.cards.length;
   const loadingCards = !ready || (lane.initialLoading && count === 0);
   const isFresh = useFreshIds(
-    lane.cards.map((card) => card.id),
+    lane.cards.map(searchMessageKey),
     ready,
     board.scope,
   );
@@ -1012,7 +1098,7 @@ const PhoneLane = memo(function PhoneLane(props: {
     [highlighted, stop, read, unread, unarchive, archive, expandedTodo, expandedSubtasks, fields, callbacks],
   );
   const renderItem = useCallback(
-    ({ item }: { item: TaskCard }) => <CardCell board={board} card={item} theme={theme} compact callbacks={callbacks} fresh={isFresh(item.id)} />,
+    ({ item }: { item: TaskCard }) => <CardCell board={board} card={item} theme={theme} compact callbacks={callbacks} fresh={isFresh(searchMessageKey(item))} />,
     [board, theme, callbacks, isFresh],
   );
   if (loadingCards) {
@@ -1071,8 +1157,9 @@ const PhoneLane = memo(function PhoneLane(props: {
       style={covered ? { opacity: 0 } : undefined}
       viewabilityConfigCallbackPairs={seen.viewabilityConfigCallbackPairs}
       data={lane.cards}
-      keyExtractor={(card) => card.id}
+      keyExtractor={searchMessageKey}
       extraData={extraData}
+
       renderItem={renderItem}
       ItemSeparatorComponent={Separator}
       contentContainerStyle={{ paddingTop: 12, paddingHorizontal: 12, paddingBottom: endSpace }}
@@ -1139,7 +1226,7 @@ const PhoneLane = memo(function PhoneLane(props: {
       theme={theme}
       strings={strings}
       onPress={() => {
-        const index = lane.cards.findIndex((card) => card.id === unseen[0]);
+        const index = lane.cards.findIndex((card) => searchMessageKey(card) === unseen[0]);
         if (index < 0) return;
         cancelScroll();
         try {

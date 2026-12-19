@@ -76,9 +76,12 @@ const en = {
   project: "Project",
   workspace: "Workspace",
   agent: "Agent",
-  labels: "Labels",
-  /** The host filter: shown while the board has more than one Paseo host. */
+  /** The host filter: which of Paseo's configured hosts the board shows. */
   host: "Host",
+  allHosts: "All hosts",
+  /** A host in the host filter that is not connected: its cards stay as last read. */
+  hostOffline: "Offline",
+  labels: "Labels",
   /** The applied filter's chip. */
   hideSubtasks: "Hide subtasks",
   /** The board's switch: on shows every subtask. */
@@ -163,8 +166,8 @@ const en = {
     project: "Filter by project",
     workspace: "Filter by workspace",
     agent: "Filter by Agent",
-    labels: "Filter by label",
     host: "Filter by host",
+    labels: "Filter by label",
     hideSubtasks: "Hide subtasks",
     doneWindow: "How far back Done and Archived reach",
     hideArchived: "Hide the archived lane",
@@ -283,8 +286,10 @@ const zh: typeof en = {
   project: "项目",
   workspace: "工作区",
   agent: "Agent",
-  labels: "标签",
   host: "主机",
+  allHosts: "全部主机",
+  hostOffline: "离线",
+  labels: "标签",
   hideSubtasks: "隐藏子任务",
   showSubtasks: "显示子任务",
   showSubtasksHint: "关闭时，运行中、待输入和失败的子任务仍会显示，父任务在同一泳道时除外",
@@ -353,8 +358,8 @@ const zh: typeof en = {
     project: "按项目筛选",
     workspace: "按工作区筛选",
     agent: "按 Agent 筛选",
-    labels: "按标签筛选",
     host: "按主机筛选",
+    labels: "按标签筛选",
     hideSubtasks: "隐藏子任务",
     doneWindow: "已完成和已归档泳道显示多久以内的任务",
     hideArchived: "隐藏已归档泳道",

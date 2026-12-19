@@ -10,9 +10,17 @@ export interface ChatComposer {
 // until the SDK release includes it; a host without it exposes no add action.
 export type ComposerTimelineItemProps<Data = unknown> = SdkTimelineItemProps<Data> & {
   composer?: ChatComposer;
+  openBrowserBeside?: (url: string) => void;
 };
 
 export const ChatComposerContext = createContext<ChatComposer | undefined>(undefined);
+
+/**
+ * True where no message box belongs, such as the Tasks details: menus there
+ * leave out Quote and Add to chat even on web, where a composer could still
+ * be found elsewhere on the page.
+ */
+export const NoComposerContext = createContext(false);
 
 export function composerQuoteText(text: string): string {
   return text.endsWith("\n") ? text : text + "\n";

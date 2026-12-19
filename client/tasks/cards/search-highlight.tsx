@@ -5,6 +5,7 @@ import type { PluginIcon } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { TaskText as Text, TASK_MONO, useTasksFontScale } from "../typography";
 import { orderedSearchHits, searchRanges, type SearchField, type SearchHit } from "../data/search-hits";
+import { HoverControl, inlineTextStyle } from "../hover-control";
 import { useHover } from "../../ui/use-hover";
 import { useInputCapabilities } from "../../ui/use-input-capabilities";
 import { useReducedMotion } from "../../ui/use-reduced-motion";
@@ -15,6 +16,7 @@ import type { TasksLanguage } from "../i18n";
 import type { TaskTokens } from "./tokens";
 import { panelChrome } from "./panel";
 import { EDGE_WIDTH, floatEdge } from "../../ui/edge";
+import { buttonOutline } from "../board/board-style";
 
 /** Return the original string when inactive: no wrapper, layout or font changes. */
 export function highlightText(text: string, query: string, dark: boolean, branch = false): ReactNode {
@@ -279,17 +281,17 @@ export function SearchHitSummary(props: {
           {touch ? strings.count(props.hits.length, props.query) : strings.countOnly(props.hits.length)}
         </Text>
         {!touch ? <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 11, color: tokens.isDark ? "#FBEFC6" : "#695327", backgroundColor: tokens.isDark ? "#5A4A17" : "#FFF3CE", paddingHorizontal: 7, paddingVertical: 3, borderRadius: 6 }}>{props.query}</Text> : null}
-        <Pressable
+        <HoverControl base={touch ? tokens.card.background : tokens.surface1} foreground={tokens.foreground}
           accessibilityRole="button"
           accessibilityLabel={strings.close}
-          style={{ marginLeft: "auto" }}
+          style={touch ? { ...inlineTextStyle, marginLeft: "auto" } : { marginLeft: "auto", borderRadius: 5 }}
           onPress={(event) => {
             event.stopPropagation();
             setOpen(false);
           }}
         >
           <Text style={{ fontSize: 12, color: tokens.foregroundMuted, ...(touch ? {} : { borderWidth: 1, borderColor: tokens.border, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 2 }) }}>{touch ? strings.close : "Esc"}</Text>
-        </Pressable>
+        </HoverControl>
       </View>
   );
   const body = (
@@ -299,15 +301,15 @@ export function SearchHitSummary(props: {
         <View style={{ flexDirection: "row", alignItems: "center", padding: 8, gap: 8 }}>
           <Text style={{ flex: 1, fontSize: 12, color: tokens.foregroundMuted }}>{props.promptNote}</Text>
           {props.onRetry ? (
-            <Pressable
-              accessibilityRole="button"
+            <HoverControl base={touch ? tokens.card.background : tokens.surface0} foreground={tokens.foreground}
+              accessibilityRole="button" style={inlineTextStyle}
               onPress={(event) => {
                 event.stopPropagation();
                 props.onRetry?.();
               }}
             >
               <Text style={{ fontSize: 12, color: tokens.foreground }}>{strings.retry}</Text>
-            </Pressable>
+            </HoverControl>
           ) : null}
         </View>
       ) : null}
@@ -338,17 +340,18 @@ export function SearchHitSummary(props: {
       ref={anchor}
       testID="task-search-summary"
       {...(Platform.OS === "web" ? {} : hoverProps)}
-      style={{
-        flex: props.minimal ? 1 : undefined,
-        // The 18px visual line borrows from the existing footer gap, keeping minimal cards the same height.
-        marginVertical: props.rowHeight === undefined ? undefined : -Math.max(0, Math.round(18 * scale) - props.rowHeight) / 2,
-        minWidth: 0,
-        marginTop: props.minimal ? undefined : 6,
-        paddingTop: props.minimal ? 0 : 6,
-        borderTopWidth: props.minimal ? 0 : 1,
-        borderTopColor: tokens.card.border,
-        zIndex: open ? 40 : undefined,
-      }}
+      style={[
+        {
+          flex: props.minimal ? 1 : undefined,
+          // The 18px visual line borrows from the existing footer gap, keeping minimal cards the same height.
+          marginVertical: props.rowHeight === undefined ? undefined : -Math.max(0, Math.round(18 * scale) - props.rowHeight) / 2,
+          minWidth: 0,
+          marginTop: props.minimal ? undefined : 6,
+          paddingTop: props.minimal ? 0 : 6,
+          zIndex: open ? 40 : undefined,
+        },
+        props.minimal ? null : buttonOutline(tokens.card.border, { right: null, bottom: null, left: null }),
+      ]}
     >
       <Pressable
         accessibilityRole="button"

@@ -21,6 +21,22 @@ const theme = { colors: { surface0: "#ffffff", surface1: "#fafafa", surface2: "#
 beforeEach(() => { motion.reduced = false; });
 
 describe("collapsed lane arrivals", () => {
+  it("counts no arrival when another host's old task under the same id takes the place of one that left", () => {
+    const store = createCollapsedArrivals();
+    const studio = { id: "studio", label: "Studio", local: false, online: true };
+    const scope = {};
+    const own = card("x", "running", 10 * 60_000);
+    const other = { ...card("x", "done", 10 * 60_000), host: studio } as TaskCard;
+    store.track(lanes([own]), ["done"], scope, true, now);
+    // The own task leaves the board (the host filter, or it ended elsewhere): Studio's long-done copy shows instead.
+    store.track(lanes([other]), ["done"], scope, true, now);
+    expect(store.get("done")).toEqual([]);
+    // The same task moving lanes on its own host still counts.
+    store.track(lanes([{ ...other, lane: "running" } as TaskCard]), ["done"], scope, true, now);
+    store.track(lanes([other]), ["done"], scope, true, now);
+    expect(store.get("done")).toEqual(["studio\u0000x"]);
+  });
+
   it.each([[1, 22, 1], [10, 26, 10], [100, 32, "99+"]] as const)("keeps %i arrivals in a circle", (count, diameter, label) => {
     const ids = Array.from({ length: count }, (_, index) => String(index));
     let renderer!: TestRenderer.ReactTestRenderer;
@@ -72,6 +88,23 @@ describe("collapsed lane arrivals", () => {
     expect(store.get("review")).toEqual([]);
     store.track(lanes([card("a", "review"), card("old", "review", 120000), card("new", "review")]), ["review"], "filtered", true, now);
     expect(store.get("review")).toEqual([]);
+  });
+
+  it("isolates a same-id provider subagent in a collapsed lane from a same-id real task in another lane across repeated tracks", () => {
+    const store = createCollapsedArrivals();
+    const subRunning = {
+      ...card("child-1", "running", 120_000),
+      subagent: { subtitle: "Explore" },
+      parent: { id: "parent-A", title: "Parent A", missing: false, archived: false },
+    } as TaskCard;
+    const realDone = card("child-1", "done", 120_000);
+    store.track(lanes([subRunning, realDone]), ["running"], "all", true, now);
+    // Repeated track with identical static positions must NOT count a phantom `+1` arrival on collapsed `running`!
+    store.track(lanes([subRunning, realDone]), ["running"], "all", true, now);
+    expect(store.get("running")).toEqual([]);
+    // Actually moving the provider subagent into collapsed `review` counts its composite key once.
+    store.track(lanes([{ ...subRunning, lane: "review" }, realDone]), ["review"], "all", true, now);
+    expect(store.get("review")).toEqual(["child-1\u0000sub\u0000parent-A"]);
   });
 
   it("fades and grows the marker only when it appears and keeps it static with reduced motion", () => {

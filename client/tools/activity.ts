@@ -8,6 +8,7 @@
  * Pure: no React, no host hooks.
  */
 import { mcpServiceIcon } from "./mcp-service-icon";
+import { readPaseoTool } from "./paseo-activity";
 import { skillIcon } from "./skill-icon";
 import { readTaskNotification } from "./task-notification";
 
@@ -22,8 +23,11 @@ export interface ActivitySection {
 }
 
 export interface ActivityData {
+  workKind?: "file" | "command" | "agent";
   verb: string;
   target?: string;
+  /** Prose explicitly supplied as the task's description within the target. */
+  targetProse?: string;
   /** `target` is a file path. */
   targetIsPath?: boolean;
   meta: string[];
@@ -36,6 +40,16 @@ export interface ActivityData {
   /** The failure to show in place of the host's, or null when the row already says it. */
   error?: string | null;
   sections: ActivitySection[];
+  /** The call as it came, for a "Show raw text" view: its arguments and the tool's own answer. */
+  raw?: ActivityRaw;
+}
+
+export interface ActivityRaw {
+  /** The arguments as JSON, absent when there were none. */
+  input?: string;
+  /** The answer as the tool gave it; JSON is laid out, other text is kept as is. */
+  output?: string;
+  outputLanguage?: "json";
 }
 
 export interface ActivityInput {
@@ -150,6 +164,18 @@ function readClaude({ name, status, detail, input }: ActivityInput): ActivityDat
       const names = readToolReferences(output);
       return names ? loadTools(names) : undefined;
     }
+    case "Monitor": {
+      // `{ type: "command", command, output: "Monitor started (task b6sjaqcty, …" }`.
+      const answer = text(record(output)?.output) ?? contentText(output);
+      const task = answer?.match(/\(task ([a-z0-9]+)/)?.[1];
+      const timeout = typeof input.timeout_ms === "number" ? input.timeout_ms / 1000 : undefined;
+      const description = text(input.description);
+      return {
+        verb: "Monitor", target: description ?? firstLine(text(input.command)), targetProse: description,
+        meta: [...(timeout ? [`up to ${formatSeconds(timeout)}`] : []), ...(task ? [task] : [])], icon: "Activity",
+        sections: [...section("Command", text(input.command), "code", "bash"), ...section("Result", answer, "markdown")],
+      };
+    }
     case "Skill": {
       const skill = text(detail.label) ?? text(input.skill) ?? text(input.command);
       return { verb: "Skill", target: skill, meta: [], icon: skillIcon(skill), sections: [] };
@@ -161,7 +187,7 @@ function readClaude({ name, status, detail, input }: ActivityInput): ActivityDat
       const meta = [to ? `to ${shortId(to)}` : undefined, result?.resumedAgentId ? "resumed" : undefined]
         .filter((entry): entry is string => Boolean(entry));
       return {
-        verb: status === "running" ? "Sending message" : "Sent message",
+        workKind: "agent", verb: status === "running" ? "Sending message" : "Sent message",
         target: text(input.summary) ?? firstLine(message), meta, icon: "Send",
         sections: section(undefined, message, "markdown"),
       };
@@ -189,6 +215,7 @@ function readClaude({ name, status, detail, input }: ActivityInput): ActivityDat
       const peers = /Peer sessions \((\d+)\)/.exec(listing ?? "")?.[1];
       const self = /^This session is (\S+)/.exec(listing ?? "")?.[1];
       return {
+        workKind: "agent",
         verb: "List sessions", target: peers ? `${peers} peer session${peers === "1" ? "" : "s"}` : undefined,
         meta: self ? [`this is ${self}`] : [], icon: "Users", sections: section(undefined, listing, "code"),
       };
@@ -214,7 +241,7 @@ function readCodex({ name, status, detail, input }: ActivityInput): ActivityData
     const keys = typeof detail.text === "string" ? detail.text : "";
     // An empty write is Codex polling the session for output.
     return {
-      verb: keys ? "Terminal input" : "Terminal", target: command, meta: keys ? [typedKeys(keys)] : [],
+      workKind: "command", verb: keys ? "Terminal input" : "Terminal", target: command, meta: keys ? [typedKeys(keys)] : [],
       icon: "SquareTerminal", sections: section("Command", command && command.length > 80 ? command : undefined, "code", "bash"),
     };
   }
@@ -350,7 +377,7 @@ function readGrok({ detail, input }: ActivityInput): ActivityData | undefined {
       const listing = text(record(output?.Content)?.content);
       const entries = listing ? listing.split("\n").length - 1 : 0;
       return {
-        verb: "List", target: text(input.target_directory), targetIsPath: true,
+        workKind: "file", verb: "List", target: text(input.target_directory), targetIsPath: true,
         meta: entries > 0 ? [plural(entries, "entry", "entries")] : [], icon: "FolderOpen",
         sections: section(undefined, listing, "code"),
       };
@@ -363,7 +390,7 @@ function readGrok({ detail, input }: ActivityInput): ActivityData | undefined {
     const search = readGrokToolSearch(label, body);
     if (search) return search;
     if (body?.startsWith("Subagent started in background.")) {
-      return { verb: "Started subtask", target: label, meta: ["background"], icon: "Workflow", sections: [] };
+      return { workKind: "agent", verb: "Started subtask", target: label, meta: ["background"], icon: "Workflow", sections: [] };
     }
   }
   return undefined;
@@ -391,8 +418,11 @@ function readOpenCode({ name, status, detail, input }: ActivityInput): ActivityD
 const ANTIGRAVITY_VERBS: Record<string, string> = {
   read_file: "Read", write_file: "Write", manage_task: "Task", list_dir: "List", view_file: "Read",
 };
+const ANTIGRAVITY_FILE_ACTIONS = new Set(["read_file", "write_file", "list_dir", "view_file"]);
 
 function readAntigravity({ name, detail, input }: ActivityInput): ActivityData | undefined {
+  // Its task tool by name, with the action in the input.
+  if (name === "manage_task" && detail.type === "unknown") return readAntigravityTask(input, detail.output);
   // Antigravity names every call `other`, or `think` for its task tools; what it did is in the label.
   if (name !== "other" && name !== "think") return undefined;
   const label = text(detail.label);
@@ -402,6 +432,7 @@ function readAntigravity({ name, detail, input }: ActivityInput): ActivityData |
     const short = body && !body.includes("\n") && body.length <= 60 ? body : undefined;
     const verb = ANTIGRAVITY_VERBS[label] ?? label.replace(/_/g, " ").replace(/^./, (letter) => letter.toUpperCase());
     return {
+      ...(ANTIGRAVITY_FILE_ACTIONS.has(label) && { workKind: "file" }),
       verb, target: short ? undefined : firstLine(body), meta: short ? [short] : [], icon: "Wrench",
       sections: short ? [] : section(undefined, body, "code"),
     };
@@ -409,6 +440,47 @@ function readAntigravity({ name, detail, input }: ActivityInput): ActivityData |
   const path = text(input.Path);
   if (detail.type === "unknown" && path && Object.keys(input).length === 1) {
     return { verb: "File", target: path, targetIsPath: true, meta: [], icon: "FileText", sections: [] };
+  }
+  return undefined;
+}
+
+/** `{ Action: "status" | "kill" | "list", TaskId: "<conversation>/task-22" }`: a background command it started. */
+function readAntigravityTask(input: Record<string, unknown>, output: unknown): ActivityData | undefined {
+  const action = text(input.Action)?.toLowerCase();
+  const id = text(input.TaskId);
+  const target = id?.split("/").pop();
+  const answer = contentText(output) ?? (output && typeof output === "object" ? JSON.stringify(output, null, 2) : undefined);
+  const sections = section(undefined, answer, "code");
+  switch (action) {
+    case "status": return { verb: "Task status", target, meta: [], icon: "SquareTerminal", sections };
+    case "kill": return { verb: "Stop task", target, meta: [], icon: "CircleStop", sections };
+    case "list": return { verb: "List tasks", meta: [], icon: "List", sections };
+    default: return action ? { verb: "Task", target: [action, target].filter(Boolean).join(" "), meta: [], icon: "SquareTerminal", sections } : undefined;
+  }
+}
+
+/* --------------------------------------------------------------------- OMP */
+
+function readOmp({ name, detail }: ActivityInput): ActivityData | undefined {
+  if (detail.type !== "plain_text") return undefined;
+  const body = typeof detail.text === "string" ? detail.text : undefined;
+  // Its code runner reports only what the code printed.
+  if (name === "eval" && (detail.label === undefined || detail.label === "eval")) {
+    const lines = body?.trim() ? body.trimEnd().split("\n").length : 0;
+    return { verb: "Run code", meta: lines ? [plural(lines, "line")] : [], icon: "Braces", sections: section("Output", body, "code") };
+  }
+  // A question whose questions never reached the timeline, only the answers: `User answers:\n{ … }`.
+  const answers = name === "ask" ? /^User answers:\s*([\s\S]*)$/.exec(body ?? "")?.[1]?.trim() : undefined;
+  if (answers !== undefined) {
+    let values: string[] = [];
+    try {
+      const parsed = JSON.parse(answers) as unknown;
+      const entries = record(parsed) ? Object.values(parsed as Record<string, unknown>) : Array.isArray(parsed) ? parsed : [parsed];
+      values = entries.flatMap((value) => Array.isArray(value) ? value : [value])
+        .map((value) => typeof value === "string" ? value : JSON.stringify(value));
+    } catch { values = answers ? [firstLine(answers) ?? answers] : []; }
+    return { verb: "Answered", target: values.join(", ") || undefined, meta: [], icon: "MessageCircleQuestion",
+      sections: section(undefined, answers, "code", answers.startsWith("{") || answers.startsWith("[") ? "json" : undefined) };
   }
   return undefined;
 }
@@ -436,5 +508,5 @@ function readCompaction({ status, detail }: ActivityInput): ActivityData {
 export function readActivity(call: ActivityInput): ActivityData | undefined {
   if (call.name === "compaction" && call.detail.type === "compaction") return readCompaction(call);
   if (call.name === "task_notification") return readTaskNotification(call);
-  return readClaude(call) ?? readCodex(call) ?? readGrok(call) ?? readOpenCode(call) ?? readAntigravity(call);
+  return readClaude(call) ?? readCodex(call) ?? readGrok(call) ?? readOpenCode(call) ?? readAntigravity(call) ?? readPaseoTool(call) ?? readOmp(call);
 }

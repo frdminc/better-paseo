@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Animated, Platform, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { withAlpha } from "../../components/theme-tokens";
+import { fadeGradientStyle } from "../../ui/fade-gradient";
 import { useReducedMotion } from "../../ui/use-reduced-motion";
 import { HoverControl } from "../hover-control";
 import { MOTION } from "../board/board-style";
@@ -11,7 +11,6 @@ import { tipProps } from "./card-hints";
 import { foldStrings } from "./fold-strings";
 import type { TaskTokens } from "./tokens";
 
-const FADE_STEPS = 6;
 /**
  * The fold's clip must not size what it clips. Yoga hands a box's children its
  * height limit (`maxHeight`), and Fabric's text measure clamps to that limit
@@ -26,11 +25,11 @@ const FADE_STEPS = 6;
 const clipOverflow = () => (Platform.OS === "web" ? "hidden" as const : "scroll" as const);
 
 /**
- * Text that folds under a fade after `limit` lines, with the same
- * "Show all · N lines" row under it as every message body. A caller that knows
- * the text's line count passes `long` and `total`; the card's title leaves
- * both out, so the fold measures the laid-out text: a title that fits stays
- * whole, and a narrower sidebar folds sooner.
+ * Text that folds under a fade after `limit` lines, with a "Show all" row
+ * under it. A caller that knows the exact line count passes `long` and `total`
+ * to display "Show all · N lines"; callers that fold by rendered height (such
+ * as Markdown messages or wrapped titles) omit `total` so the label stays
+ * "Show all" instead of an estimated line count.
  */
 export function FoldedText(props: {
   id: string;
@@ -42,7 +41,7 @@ export function FoldedText(props: {
   expanded: boolean;
   /** Whether the text overflows the fold; measured when absent. */
   long?: boolean;
-  /** The text's line count; measured when absent. */
+  /** Exact line count for the fold button; when absent, the button omits a line count. */
   total?: number;
   fadeColor: string;
   touch?: boolean;
@@ -62,6 +61,12 @@ export function FoldedText(props: {
   const progress = useRef(new Animated.Value(props.expanded ? 1 : 0)).current;
   /** Where `progress` rests; null while an animation was cut short. */
   const target = useRef<boolean | null>(props.expanded);
+  /**
+   * Whether the fold rests wide open. An open fold drops its clip, so what the
+   * text draws past its box (a table menu's shadow on its left) shows whole;
+   * it clips again only to fold or while it moves.
+   */
+  const [restsOpen, setRestsOpen] = useState(props.expanded);
   const limit = props.limit * props.line;
   // Android's text box keeps a few font-padding pixels past its lines; count
   // whole lines so a title that just fits five stays whole.
@@ -73,13 +78,19 @@ export function FoldedText(props: {
     if (reduced || !long || !measured) {
       target.current = props.expanded;
       progress.setValue(props.expanded ? 1 : 0);
+      setRestsOpen(props.expanded);
       return;
     }
     if (target.current === props.expanded) return;
     target.current = props.expanded;
-    const animation = Animated.timing(progress, { toValue: props.expanded ? 1 : 0, duration: props.expanded ? 180 : 140, easing: MOTION.ease, useNativeDriver: false, isInteraction: false });
+    setRestsOpen(false);
+    const opening = props.expanded;
+    const animation = Animated.timing(progress, { toValue: opening ? 1 : 0, duration: opening ? 180 : 140, easing: MOTION.ease, useNativeDriver: false, isInteraction: false });
     let done = false;
-    animation.start(({ finished }) => { done = finished; });
+    animation.start(({ finished }) => {
+      done = finished;
+      if (finished && opening) setRestsOpen(true);
+    });
     return () => {
       if (done) return;
       animation.stop();
@@ -92,10 +103,12 @@ export function FoldedText(props: {
   }, [props.expanded, long, reduced, progress, measured]);
   const folded = long && !props.expanded;
   const overflow = clipOverflow();
-  const style = !long || (props.expanded && (reduced || height === null)) ? null
+  const style = !long || (props.expanded && (restsOpen || reduced || height === null)) ? null
     : reduced || height === null ? { maxHeight: limit, overflow }
     : { maxHeight: progress.interpolate({ inputRange: [0, 1], outputRange: [Math.min(limit, height), height] }), overflow };
-  const total = props.total ?? (height === null ? 0 : Math.max(1, Math.round(height / props.line)));
+  const exactTotal = props.total !== undefined && props.total > 0 ? props.total : undefined;
+  const showRow = long && (exactTotal !== undefined || (height !== null && height > 0));
+  const toggleLabel = props.expanded ? words.showLess : words.showAll(exactTotal);
   return (
     <View>
       <Animated.View style={style} testID={`${props.id}-text`}>
@@ -103,19 +116,19 @@ export function FoldedText(props: {
           {props.children}
         </View>
         {folded ? (
-          // A heading or code block cuts the last line anywhere: fade it out.
-          <View testID={`${props.id}-fade`} pointerEvents="none" style={{ position: "absolute", left: 0, right: 0, bottom: 0, height: props.line, flexDirection: "column" }}>
-            {Array.from({ length: FADE_STEPS }, (_, step) => (
-              <View key={step} style={{ flex: 1, backgroundColor: withAlpha(props.fadeColor, (step + 1) / FADE_STEPS) }} />
-            ))}
-          </View>
+          // A heading, image, or code block cuts the bottom anywhere: fade it out smoothly.
+          <View
+            testID={`${props.id}-fade`}
+            pointerEvents="none"
+            style={[{ position: "absolute", left: 0, right: 0, bottom: 0, height: props.line }, fadeGradientStyle(props.fadeColor, "to bottom")]}
+          />
         ) : null}
       </Animated.View>
-      {long && total > 0 ? (
+      {showRow ? (
         <View style={{ minHeight: props.touch ? 36 : 28, flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <HoverControl base={props.fadeColor} foreground={props.tokens.foreground} accessibilityRole="button" accessibilityState={{ expanded: props.expanded }} {...tipProps(props.expanded ? words.showLess : words.showAll(total))} onPress={props.onToggle} hitSlop={4} testID={`${props.id}-more`} style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6 }}>
+          <HoverControl base={props.fadeColor} foreground={props.tokens.foreground} accessibilityRole="button" accessibilityState={{ expanded: props.expanded }} {...tipProps(toggleLabel)} onPress={props.onToggle} hitSlop={4} testID={`${props.id}-more`} style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingStart: 6, paddingEnd: 8, paddingVertical: 3, borderRadius: 6 }}>
             <Icon name={props.expanded ? "ChevronsUp" : "ChevronsDown"} size={14} color={props.tokens.foregroundMuted} />
-            <Text style={{ fontSize: F.sm, color: props.tokens.foregroundMuted }}>{props.expanded ? words.showLess : words.showAll(total)}</Text>
+            <Text style={{ fontSize: F.sm, color: props.tokens.foregroundMuted }}>{toggleLabel}</Text>
           </HoverControl>
         </View>
       ) : null}

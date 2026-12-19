@@ -32,7 +32,12 @@ export interface OracleCard {
 }
 
 const PARENT_LABEL = "paseo.parent-agent-id";
-type RawAgent = PaseoAgent & { lastError?: string | null; activeTurn?: unknown };
+type RawAgent = PaseoAgent & {
+  lastError?: string | null;
+  activeTurn?: unknown;
+  waitingOn?: number;
+  backgroundWork?: { count: number; runningCount?: number } | null;
+};
 
 function ownLane(agent: RawAgent, workspaces: Map<string, PaseoWorkspace>, previouslySettled: boolean): Omit<OracleCard, "id" | "settledAt" | "historyAt" | "hidden" | "parentId"> {
   const workspace = agent.workspaceId ? workspaces.get(agent.workspaceId) : undefined;
@@ -44,14 +49,20 @@ function ownLane(agent: RawAgent, workspaces: Map<string, PaseoWorkspace>, previ
   }
   if (agent.status === "error" || agent.attentionReason === "error") return { lane: "review", failed: true, reason: "error status" };
   if (agent.status === "running") return { lane: "running", failed: false, reason: "running" };
-  if (agent.status === "initializing") {
-    const restoring = (previouslySettled || Boolean(agent.lastUserMessageAt)) && !agent.activeTurn;
-    if (!restoring) return { lane: "running", failed: false, reason: "initializing a new agent" };
-  }
-  if (agent.lastError && (agent.status === "idle" || agent.status === "closed" || agent.status === "initializing")) {
+  const restoring = agent.status === "initializing" && (previouslySettled || Boolean(agent.lastUserMessageAt)) && !agent.activeTurn;
+  if (agent.lastError && (agent.status === "idle" || agent.status === "closed" || restoring)) {
     return { lane: "review", failed: true, reason: "settled with lastError" };
   }
+  // Paseo's `waiting` bucket outranks an unread finish: work it waits on wakes it again.
+  // Only a settled agent without a turn: one starting or restoring keeps its own lane.
+  const waitingOn = agent.waitingOn ?? agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0;
+  if ((agent.status === "idle" || agent.status === "closed") && !agent.activeTurn && waitingOn > 0) {
+    return { lane: "running", failed: false, reason: `waiting on ${waitingOn}` };
+  }
   if (agent.requiresAttention) return { lane: "review", failed: false, reason: "requiresAttention" };
+  if (agent.status === "initializing" && !restoring) {
+    return { lane: "running", failed: false, reason: "initializing a new agent" };
+  }
   return { lane: "done", failed: false, reason: "settled, read" };
 }
 
@@ -59,7 +70,8 @@ function ownLane(agent: RawAgent, workspaces: Map<string, PaseoWorkspace>, previ
  * An unlinked dispatched worker has a card even in the background.
  * Plugin helpers and other background agents have no standalone card.
  * A parent that settled while a child still runs
- * or waits for input stays running (`withActiveSubtasks`).
+ * or waits for input stays running (`withActiveSubtasks`), as does an
+ * agent the daemon counts as waiting on work (`waitingOn`).
  */
 export function oracleLanes(agents: readonly PaseoAgent[], workspaceList: readonly PaseoWorkspace[], settledBefore?: ReadonlySet<string>): Map<string, OracleCard> {
   const workspaces = new Map(workspaceList.map((workspace) => [workspace.id, workspace]));
@@ -87,7 +99,8 @@ export function oracleLanes(agents: readonly PaseoAgent[], workspaceList: readon
       const child = cards.get(raw.id);
       const parent = parentId ? cards.get(parentId) : undefined;
       if (!child || !parent || child.lane === "archived") continue;
-      if ((child.lane === "running" || child.lane === "needs_input") && (parent.lane === "review" || parent.lane === "done") && !parent.failed) {
+      if (parent.lane !== "review" && parent.lane !== "done") continue;
+      if (child.lane === "running" || (child.lane === "needs_input" && !parent.failed)) {
         cards.set(parent.id, { ...parent, lane: "running", reason: `child ${raw.id.slice(0, 8)} still ${child.lane}` });
         changed = true;
       }
@@ -164,4 +177,10 @@ export function compareWithOracle(
       : `${id} "${actual.title}" in ${actual.lane} with no record`);
   }
   return mismatches;
+}
+
+/** Provider failures are acknowledged per occurrence, independently of the parent lane. */
+export function providerLane(status: string, updatedAt: string, acknowledgedAt: string | undefined) {
+  if (status === "running") return "running";
+  return status === "failed" && updatedAt !== acknowledgedAt ? "review" : "done";
 }

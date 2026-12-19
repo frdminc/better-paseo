@@ -32,6 +32,7 @@ class ElementMock extends EventTarget {
   hidden = false;
   offsetWidth = 180;
   offsetHeight = 30;
+  scrollTop = 0;
   html = "";
   private ownText = "";
   constructor(readonly tag = "") { super(); }
@@ -198,6 +199,31 @@ afterEach(() => {
 });
 
 describe("selection bar Translate", () => {
+  it("renders successive job updates without resetting the reading position and retries with a clean result", async () => {
+    call.mockResolvedValueOnce({ state: "running" })
+      .mockResolvedValueOnce({ state: "running", text: "第一段" })
+      .mockResolvedValueOnce({ state: "running", text: "第一段\n\n第二段" })
+      .mockResolvedValueOnce(done("第一段\n\n第二段"))
+      .mockResolvedValueOnce(done("重新翻译"));
+    select("selected text", surface({ agentId: "agent-1", kind: "assistant_message", streaming: false }));
+    button("Translate")!.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(panel().querySelector(".panel-body")?.textContent).toBe("第一段");
+    expect(button("Copy translation")).toBeUndefined();
+    panel().querySelector(".panel-body")!.scrollTop = 45;
+    await vi.advanceTimersByTimeAsync(80);
+    expect(panel().querySelector(".panel-body")?.textContent).toBe("第一段\n\n第二段");
+    expect(panel().querySelector(".panel-body")?.scrollTop).toBe(45);
+    await vi.advanceTimersByTimeAsync(80);
+    expect(panel().querySelector(".panel-body")?.scrollTop).toBe(45);
+    expect(button("Copy translation")).toBeDefined();
+    button("Retry")!.click();
+    await flush();
+    expect(panel().querySelector(".panel-body")?.textContent).toBe("重新翻译");
+    expect(panel().querySelector(".panel-body")?.scrollTop).toBe(0);
+    expect(call.mock.calls.at(-1)?.[0].jobId).not.toBe(call.mock.calls[0]?.[0].jobId);
+  });
+
   it("keeps the copy bar for unscoped paragraphs within one surface", () => {
     const root = surface(null);
     const first = new ElementMock(); first.dataset.bcblock = ""; root.appendChild(first);
@@ -431,6 +457,40 @@ describe("selection bar Translate", () => {
       expect(input.selectionStart).toBe(snippet.length);
     },
   );
+
+  it("uses the highlighted detail text for copy and translation even if menu focus clears the selection", async () => {
+    const node = surface({ agentId: "detail-agent", kind: "tool_output", streaming: false });
+    const details = { body: node.parentElement as unknown as HTMLElement, tokens };
+    const text = "  first line\n\nlast line";
+    select(text, node);
+    const target = selectionMenuTarget({ x: 130, y: 205 }, details);
+    expect(target?.text).toBe(text);
+    expect(target?.quote).toBeNull();
+    expect(selectionMenuTarget({ x: 300, y: 205 }, details)).toBeNull();
+    expect(selectionMenuTarget({ x: 130, y: 205 }, { ...details, body: new ElementMock() as unknown as HTMLElement })).toBeNull();
+    selected = null;
+    call.mockResolvedValue(done("译文"));
+    target!.translate!();
+    await flush();
+    expect(call.mock.calls[0]?.[0].text).toContain("first line\n\nlast line");
+    expect(panel().querySelector(".panel-body")?.textContent).toBe("译文");
+  });
+
+  it("does not enable the selection bar after a detail-only translation", async () => {
+    act(() => renderer?.unmount());
+    renderer = undefined;
+    const node = surface({ agentId: "detail-agent", kind: "tool_output", streaming: false });
+    const details = { body: node.parentElement as unknown as HTMLElement, tokens };
+    selected = { text: "original", node };
+    const action = selectionMenuTarget({ x: 130, y: 205 }, details)?.translate;
+    expect(action).toBeTypeOf("function");
+    call.mockResolvedValue(done("译文"));
+    action!();
+    await flush();
+    expect(call).toHaveBeenCalledOnce();
+    select("another selection", node);
+    expect(host()).toBeUndefined();
+  });
 
   it("offers copy and translate in a details sidebar and restores Add to chat in the conversation", async () => {
     const scope = { agentId: "agent-1", kind: "assistant_message" as const, streaming: false };

@@ -27,7 +27,8 @@ describe.skipIf(!paseoBin())("lanes through real turns", () => {
   let storedId: string;
 
   beforeAll(async () => {
-    daemon = await createPrivateDaemon();
+    // Its agent tools let a task hand work off to another and wait on it (the provider's `spawn`).
+    daemon = await createPrivateDaemon({ config: { daemon: { mcp: { injectIntoAgents: true } } } });
     await daemon.start();
     await installDirectoryPlugin(daemon, providerDir, PROVIDER);
     cwd = path.join(daemon.home, "work");
@@ -74,21 +75,49 @@ describe.skipIf(!paseoBin())("lanes through real turns", () => {
     const before = await connection.api.agents.list();
     const settledBefore = new Set(before.entries.filter(({ agent }) => agent.status === "idle" || agent.status === "closed").map(({ agent }) => agent.id));
     expect(settledBefore.has(storedId)).toBe(true);
+    // Paseo 0.18 loaded a stored task to read its history: `ensureAgentLoaded` emitted initializing,
+    // then idle, before it answered. Since 0.19 (upstream #11410) a stored timeline is served
+    // without loading the task, and no update comes. The read's answer reaches `other` before the
+    // board's connection has necessarily seen those updates, so the read is closed by a barrier:
+    // a metadata write on the same task, made after the answer. The daemon queues each task's
+    // updates to a connection in order (agent-updates-service `enqueueAgentUpdate`, per agent id),
+    // and the load's updates were queued before the answer, so on the board's connection the
+    // barrier comes after all of them. `setMetadata` never loads a stored task (it writes the
+    // record) and moves the task's `updatedAt`, which the card shows: the board drawing that
+    // `updatedAt` has drawn every update before it.
+    const BARRIER = "better-paseo.test.history-read";
+    const token = `${storedId}:${Date.now()}`;
     const expected: string[] = [];
     const states: string[] = [];
+    const seen: { barrier: { index: number; updatedAt: string } | null } = { barrier: null };
     const off = connection.daemon.subscribeRawMessages((message) => {
       if (message.type !== "agent_update") return;
       const p = message.payload;
       if (p.kind !== "upsert" || p.agent.id !== storedId) return;
+      if (!seen.barrier && p.agent.metadata?.[BARRIER] === token) seen.barrier = { index: states.length, updatedAt: p.agent.updatedAt };
       states.push(p.agent.status);
       expected.push(oracleLanes([p.agent], workspaces.entries, settledBefore).get(storedId)!.lane);
     });
     try {
-      await other.api.agents.ref(storedId).timeline.refetch({ direction: "tail", projection: "projected", limit: 12 });
-      await board.until(() => expect(states).toContain("idle"));
-      expect(states).toContain("initializing");
-      await lane(storedId, "done");
-      expect(new Set(expected)).toEqual(new Set(["done"]));
+      const fetched = await other.api.agents.ref(storedId).timeline.refetch({ direction: "tail", projection: "projected", limit: 12 });
+      // The read answers with the stored task, settled, which the board puts in done.
+      expect(fetched.error).toBeNull();
+      expect(fetched.agent?.id).toBe(storedId);
+      expect(oracleLanes([fetched.agent!], workspaces.entries, settledBefore).get(storedId)?.lane).toBe("done");
+      await other.api.agents.ref(storedId).setMetadata({ [BARRIER]: token });
+      await board.until(() => expect(seen.barrier).not.toBeNull());
+      const closed = seen.barrier!;
+      await board.until(() => expect(card(storedId)?.timing.updatedAt).toBe(closed.updatedAt));
+      const read = states.slice(0, closed.index);
+      if (read.length > 0) {
+        // The host loads a task to read it: the whole load, initializing then idle, came before the barrier.
+        expect(read.every((value) => value === "initializing" || value === "idle")).toBe(true);
+        expect(read.indexOf("initializing")).toBeGreaterThanOrEqual(0);
+        expect(read.lastIndexOf("idle")).toBeGreaterThan(read.indexOf("initializing"));
+      }
+      // Loaded or not, every update up to the barrier is one the board puts in done, and the card never left it.
+      expect(expected.slice(0, closed.index + 1).every((value) => value === "done")).toBe(true);
+      expect(card(storedId)?.lane).toBe("done");
       expect(path_(storedId)).toEqual(["done"]);
       await other.api.agents.ref(storedId).send("hold:1500");
       await lane(storedId, "running");
@@ -151,6 +180,22 @@ describe.skipIf(!paseoBin())("lanes through real turns", () => {
     expect(path_(task.id)).toEqual(["running", "review", "archived"]);
   });
 
+  it("keeps a failed parent running until its last child stops", async () => {
+    const parent = await start("hold:500 fail");
+    await lane(parent.id, "review", "failed");
+    const first = await start("wait", { parent });
+    const last = await start("wait", { parent });
+    await lane(first.id, "running");
+    await lane(last.id, "running");
+    await lane(parent.id, "running", "running");
+    await other.daemon.cancelAgent(first.id);
+    await board.until(() => expect(card(first.id)?.lane).not.toBe("running"), 30_000);
+    expect(card(parent.id)).toMatchObject({ lane: "running", waitingOnSubtasks: true, failedWhileWaiting: true });
+    await other.daemon.cancelAgent(last.id);
+    await lane(parent.id, "review", "failed");
+    expect(path_(parent.id)).toEqual(["running", "review", "running", "review"]);
+  });
+
   it("keeps a parent running while its subtask runs, then puts both in review", async () => {
     const parent = await start("hold:200");
     await lane(parent.id, "review");
@@ -161,6 +206,29 @@ describe.skipIf(!paseoBin())("lanes through real turns", () => {
     await lane(child.id, "review");
     await lane(parent.id, "review");
     expect(path_(child.id)).toEqual(["running", "review"]);
+  });
+
+  it("keeps a task running while it waits on a task it handed off, and reviews it once the wait ends", async () => {
+    // The task starts another through Paseo's agent tools, asks to hear when it finishes, and ends its
+    // turn: idle and unread, with nothing on the board linking the two but the daemon's `waitingOn`.
+    const task = await start("spawn");
+    const spawnedTitle = `spawned by lanes ${count}: spawn`;
+    const spawnedCard = () => board.current.lanes.running.cards.find((candidate) => candidate.title === spawnedTitle);
+    await board.until(() => expect(spawnedCard()).toBeDefined(), 30_000);
+    const spawned = spawnedCard()!;
+    await board.until(() => expect(card(task.id)).toMatchObject({ lane: "running", waitingOn: 1, parent: null }), 30_000);
+    expect(card(spawned.id)?.parent).toBeNull();
+    const [raw] = (await listAllAgents(other.api, {})).filter(({ id }) => id === task.id);
+    expect(raw).toMatchObject({ status: "idle", requiresAttention: true, waitingOn: 1 });
+    const expected = oracleLanes([raw!], await listAllWorkspaces(other.api));
+    expect(compareWithOracle(new Map([[task.id, card(task.id)!]]), expected, 86_400_000)).toEqual([]);
+    // It stays: the daemon sends nothing more until the handed-off task settles.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(card(task.id)?.lane).toBe("running");
+    await other.daemon.cancelAgent(spawned.id);
+    await lane(task.id, "review");
+    expect(card(task.id)?.waitingOn ?? 0).toBe(0);
+    expect(path_(task.id)).toEqual(["running", "review"]);
   });
 
   it("never shows a background agent, and keeps its parent running while it runs", async () => {

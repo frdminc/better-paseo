@@ -4,6 +4,7 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
 import { insertIntoComposer, type SelectionMenuTarget } from "./selection-actions";
 import { blockSelectionText } from "./markdown/render/block-selection";
 import { lexBlock } from "./markdown/lex";
+import { tokensSpanClosedBracketMath } from "./markdown/math";
 import { selectionViewLoading, selectionViewRetryable } from "../translation/selection";
 import type { InlineTranslationState } from "../translation/inline";
 import { SHOW_ORIGINAL_ICON, TRANSLATE_ICON } from "../translation/ui";
@@ -24,22 +25,33 @@ export interface ReplyBlockMenuActions {
   /** The composer took nothing: the text went to the clipboard instead. */
   quoteFallback(text: string): void;
   quoted(): void;
+  /** An image block's Quote put nothing in the composer. */
+  quoteImagesFailed(): void;
 }
 
 /** The block's text as read: what Copy and Quote put out, without formatting marks, link targets or fences. */
 export function replyBlockCopy(markdown: string, codexDirectives: boolean): { text: string } {
-  const blocks: Token[] = lexBlock(markdown, false, codexDirectives).filter((token) => token.type !== "space" && token.type !== "def");
+  const tokens = lexBlock(markdown, false, codexDirectives);
+  if (tokensSpanClosedBracketMath(tokens)) return { text: markdown.trimEnd() };
+  const blocks: Token[] = tokens.filter((token) => token.type !== "space" && token.type !== "def");
   return { text: blockSelectionText(blocks) };
 }
+
+const COPY_KEY = "C";
+const QUOTE_KEY = "Q";
+const TRANSLATE_KEY = "T";
 
 /**
  * The sections of a reply block's right-click menu: Copy and Quote, then
  * Translate. Over a selection they act on the selection, as the selection
  * bar does; elsewhere on the whole block, and Translate is the block's own
  * translate button, sharing its state. Empty when there is nothing to act on.
+ * Each row has a menu key (web): C, Q and T, the last for whichever of
+ * Translate, Show original or Retry the row shows.
  */
 export function replyBlockMenu(input: {
   language: SettingsLanguagePreference;
+  canQuote: boolean;
   /** The live selection under the click, if any. */
   selection: SelectionMenuTarget | null;
   /** Plain visible text for non-Markdown blocks; overrides `markdown` when set. */
@@ -47,6 +59,12 @@ export function replyBlockMenu(input: {
   /** The Markdown the block shows, original or translated. */
   markdown: string;
   codexDirectives: boolean;
+  /**
+   * An image block's Quote: attaches its images to the composer instead of
+   * writing its text, whose only words are the images' labels. Resolves
+   * whether the composer took them.
+   */
+  quoteImages?: () => Promise<boolean>;
   translation: InlineTranslationState | null;
   /** The menu's icon colour, for the translate marks. */
   iconColor: string;
@@ -58,13 +76,13 @@ export function replyBlockMenu(input: {
   const sections = (copy: MenuItem[], translate: MenuItem[]): MenuSection[] =>
     [{ key: "copy", items: copy }, { key: "translate", items: translate }].filter((section) => section.items.length > 0);
   if (selection) {
-    const quote = selection.quote;
+    const quote = input.canQuote && selection.quote;
     return sections([
-      { key: "block-menu-copy", icon: "Copy", label: label("Copy selected"), onSelect: () => actions.copy(selection.text) },
-      ...(quote ? [{ key: "block-menu-quote", icon: "TextQuote", label: label("Quote selected"), onSelect: () => {
+      { key: "block-menu-copy", icon: "Copy", label: label("Copy selected"), shortcut: COPY_KEY, onSelect: () => actions.copy(selection.text) },
+      ...(quote ? [{ key: "block-menu-quote", icon: "TextQuote", label: label("Quote selected"), shortcut: QUOTE_KEY, onSelect: () => {
         if (quote()) actions.quoted(); else actions.quoteFallback(selection.text);
       } }] : []),
-    ], selection.translate ? [{ key: "block-menu-translate", leading: mark(TRANSLATE_ICON), label: label("Translate selected"), onSelect: selection.translate }] : []);
+    ], selection.translate ? [{ key: "block-menu-translate", leading: mark(TRANSLATE_ICON), label: label("Translate selected"), shortcut: TRANSLATE_KEY, onSelect: selection.translate }] : []);
   }
   const copy = input.plainText !== undefined ? { text: input.plainText } : replyBlockCopy(input.markdown, input.codexDirectives);
   if (!copy.text.trim()) return [];
@@ -74,16 +92,21 @@ export function replyBlockMenu(input: {
     const shown = state.active && state.view?.status === "done";
     const loading = state.active && selectionViewLoading(state.view);
     const retry = state.active && !!state.view && !shown && selectionViewRetryable(state.view);
-    translate.push(shown ? { key: "block-menu-translate", leading: mark(SHOW_ORIGINAL_ICON), label: label("Show original"), onSelect: state.toggle }
-      : loading ? { key: "block-menu-translate", leading: mark(TRANSLATE_ICON), label: label("Translating..."), disabled: true }
-        : retry ? { key: "block-menu-translate", icon: "RotateCw", label: label("Retry"), onSelect: state.toggle }
-          : { key: "block-menu-translate", leading: mark(TRANSLATE_ICON), label: label("Translate"), onSelect: state.toggle });
+    translate.push(shown ? { key: "block-menu-translate", leading: mark(SHOW_ORIGINAL_ICON), label: label("Show original"), shortcut: TRANSLATE_KEY, onSelect: state.toggle }
+      : loading ? { key: "block-menu-translate", leading: mark(TRANSLATE_ICON), label: label("Translating..."), shortcut: TRANSLATE_KEY, disabled: true }
+        : retry ? { key: "block-menu-translate", icon: "RotateCw", label: label("Retry"), shortcut: TRANSLATE_KEY, onSelect: state.toggle }
+          : { key: "block-menu-translate", leading: mark(TRANSLATE_ICON), label: label("Translate"), shortcut: TRANSLATE_KEY, onSelect: state.toggle });
   }
   return sections([
-    { key: "block-menu-copy", icon: "Copy", label: label("Copy"), onSelect: () => actions.copy(copy.text) },
-    { key: "block-menu-quote", icon: "TextQuote", label: label("Quote"), onSelect: () => {
+    { key: "block-menu-copy", icon: "Copy", label: label("Copy"), shortcut: COPY_KEY, onSelect: () => actions.copy(copy.text) },
+    ...(input.canQuote ? [{ key: "block-menu-quote", icon: "TextQuote", label: label("Quote"), shortcut: QUOTE_KEY, onSelect: () => {
+      const images = input.quoteImages;
+      if (images) {
+        void images().then((taken) => { if (taken) actions.quoted(); else actions.quoteImagesFailed(); }, actions.quoteImagesFailed);
+        return;
+      }
       if (actions.quote(copy.text)) actions.quoted(); else actions.quoteFallback(copy.text);
-    } },
+    } }] : []),
   ], translate);
 }
 
@@ -98,6 +121,7 @@ export function ReplyBlockMenu(props: {
   plainText?: string;
   markdown: string;
   codexDirectives: boolean;
+  quoteImages?: () => Promise<boolean>;
   translation: InlineTranslationState | null;
   /** Where Quote looks for the chat's composer. */
   element: Element | null;
@@ -109,13 +133,15 @@ export function ReplyBlockMenu(props: {
   const { language } = useEnhancerPreferences();
   const theme = props.tokens.hostTheme;
   const sections = replyBlockMenu({
-    language, selection: props.selection, plainText: props.plainText, markdown: props.markdown, codexDirectives: props.codexDirectives, translation: props.translation,
+    canQuote: !props.element?.closest?.("[data-bcnocomposer]"),
+    language, selection: props.selection, plainText: props.plainText, markdown: props.markdown, codexDirectives: props.codexDirectives, quoteImages: props.quoteImages, translation: props.translation,
     iconColor: theme.colors.foregroundMuted,
     actions: {
       copy: (text) => { void copy(text, { feedback: "toast", label: "Copy" }); },
       quote: (snippet) => insertIntoComposer(snippet, props.element, false),
       quoteFallback: (text) => { void copy(text, { feedback: "toast", label: "Copy" }); },
       quoted: () => toast.show(toolbarLabel("Quoted in the message box", language)),
+      quoteImagesFailed: () => toast.error(toolbarLabel("Couldn't add the image to the message box", language)),
     },
   });
   return <TasksTypography theme={theme}>

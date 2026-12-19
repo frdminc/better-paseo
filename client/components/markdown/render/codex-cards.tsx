@@ -1,5 +1,5 @@
 import React, { useContext, useRef, useState } from "react";
-import { Image, Platform, Pressable, Text, View, type LayoutChangeEvent } from "react-native";
+import { Image, Platform, Pressable, Text, View, Dimensions, useWindowDimensions, type LayoutChangeEvent, type ViewStyle } from "react-native";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import type { Token } from "../../../vendor/marked";
 import { useEnhancerPreferences } from "../../../preferences";
@@ -7,8 +7,13 @@ import { resolveLanguage } from "../../../i18n/settings-strings";
 import { CopyButton } from "../../../ui/copy-button";
 import { useCopy } from "../../../ui/use-copy";
 import { useHover } from "../../../ui/use-hover";
-import { ToolbarItem, ToolbarMetricsContext } from "../../../ui/toolbar-button";
+import { TimelineToolbarContext, ToolbarButton, ToolbarItem, ToolbarMetricsContext } from "../../../ui/toolbar-button";
 import { useInputCapabilities } from "../../../ui/use-input-capabilities";
+import { useTimelineActionVisibility } from "../../../ui/timeline-actions";
+import { useReducedMotion } from "../../../ui/use-reduced-motion";
+import { PointMenu } from "../../../ui/menu/point-menu";
+import { DETAILS_BREAKPOINTS } from "../../../details/layout-model";
+import { CodexFileIcon, type FileGlyph } from "./codex-file-icons";
 import { PathContext } from "../../../ui/path-text";
 import { ChatComposerContext, composerQuoteText } from "../../../ui/chat-composer";
 import { useDisclosure, hashText } from "../../../state/disclosure-store";
@@ -19,6 +24,8 @@ import { formatPath } from "../../../paths/format-path";
 import { previewsAsText } from "../../../../shared/text-file-rpc";
 import { useFilePreview } from "../../../details/file-preview";
 import { openLink } from "../../open-link";
+import { mix, withAlpha as colorWithAlpha } from "../../theme-tokens";
+import { fadeGradientStyle } from "../../../ui/fade-gradient";
 import { insertIntoComposer } from "../../selection-actions";
 import { codexFileName, codexPath, urlFileName, type CodexFollowup, type CodexToken, type WritingSection } from "../codex";
 import { blockSelectionText } from "./block-selection";
@@ -28,6 +35,8 @@ import { MarkdownProse } from "./prose";
 import { selectionColorProps } from "../../text-selection";
 import { FILE_ICON_BOX, FILE_ROW_PADDING, FOLLOWUP_HEIGHT, THREAD_NOTE_HEIGHT, WRITING_HEADER_HEIGHT } from "./codex-metrics";
 import { ProseSpan } from "../../../ui/prose-text";
+import { lexBlock } from "../lex";
+import { inlineTranslationText, InlineTranslateButtonWithTokens, InlineTranslationNoticeWithTokens, MarkdownCardTranslation, type InlineTranslationState } from "../../../translation/inline";
 
 type Zh = boolean;
 const pick = (zh: Zh, cn: string, en: string) => (zh ? cn : en);
@@ -50,8 +59,7 @@ const DRAFT = { icon: "PenLine", zh: "成稿", en: "Draft" };
 
 /** Lines of body a long settled card shows before "Show all". */
 const FOLD_LINES = 14;
-const FADE_ALPHAS = [0.15, 0.35, 0.55, 0.75, 0.9];
-const FADE_STEP = 10;
+const FADE_HEIGHT = 50;
 
 const CJK = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]/g;
 
@@ -81,31 +89,12 @@ export function writingTitle(tokens: readonly Token[]): { title: string; rest: T
   return { title: text, rest };
 }
 
-function withAlpha(color: string, alpha: number): string | null {
-  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color)?.[1];
-  if (!hex) return null;
-  const full = hex.length === 3 ? [...hex].map((c) => c + c).join("") : hex;
-  const [r, g, b] = [0, 2, 4].map((at) => parseInt(full.slice(at, at + 2), 16));
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
 function mailto(attrs: Record<string, string>, body: string): string | null {
   if (!attrs.recipient) return null;
   const query = [["cc", attrs.cc], ["bcc", attrs.bcc], ["subject", attrs.subject], ["body", body]]
     .filter((entry): entry is [string, string] => !!entry[1])
     .map(([key, value]) => `${key}=${encodeURIComponent(value)}`).join("&");
   return `mailto:${attrs.recipient.split(/[,;]\s*/).map(encodeURIComponent).join(",")}${query ? `?${query}` : ""}`;
-}
-
-function HeaderButton({ icon, label, onPress, context }: { icon: string; label: string; onPress(): void; context: RenderContext }) {
-  const { tokens, metrics } = context;
-  const { hovered, hoverProps } = useHover();
-  return <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} {...hoverProps} hitSlop={6}
-    style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, height: 28, paddingHorizontal: 8, borderRadius: 6,
-      backgroundColor: pressed ? tokens.v2.surface2 : hovered ? tokens.v2.surface2 : "transparent" })}>
-    <Icon name={icon} size={14} color={tokens.foreground} />
-    <Text selectable={false} style={{ color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: metrics.bodySize - 2 }}>{label}</Text>
-  </Pressable>;
 }
 
 export function CodexWritingCard({ token, context, open, renderTokens }: {
@@ -126,7 +115,7 @@ export function CodexWritingCard({ token, context, open, renderTokens }: {
   const body = section?.text.trim() ?? "";
   const plain = section ? blockSelectionText(section.tokens) : "";
   const length = lengthLabel(variant, writingLength(plain), zh);
-  const titled = section && variant !== "email" && variant !== "chat_message" && variant !== "social_post" ? writingTitle(section.tokens) : null;
+  const hasTitle = variant !== "email" && variant !== "chat_message" && variant !== "social_post";
   // Watched while it streamed: stays open, also once the reply ends. Read later: a long one starts folded.
   const [liveAtMount] = useState(open);
   const [expanded, setExpanded] = useDisclosure(`codex-writing:${token.attrs.id ?? ""}:${hashText(token.raw)}`, liveAtMount);
@@ -142,77 +131,92 @@ export function CodexWritingCard({ token, context, open, renderTokens }: {
       .filter((field): field is readonly [string, string] => !!field[1])
     : [];
   const onLayout = (event: LayoutChangeEvent) => setHeight(event.nativeEvent.layout.height);
-  const fades = FADE_ALPHAS.map((alpha) => withAlpha(tokens.surface0, alpha));
-  return <View testID="codex-writing" accessibilityLabel={`${pick(zh, kind.zh, kind.en)}${titled ? `：${titled.title}` : ""}`}
+  const renderCard = (inline?: InlineTranslationState) => {
+    const translated = inlineTranslationText(inline);
+    const visibleTokens = translated !== null
+      ? lexBlock(translated, false, false)
+      : section?.tokens;
+    const titled = hasTitle && visibleTokens ? writingTitle(visibleTokens) : null;
+    return <View testID="codex-writing" accessibilityLabel={`${pick(zh, kind.zh, kind.en)}${titled ? `：${titled.title}` : ""}`}
     style={{ borderWidth: 1, borderColor: tokens.v2.border, borderRadius: 8, overflow: "hidden" }}>
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, height: WRITING_HEADER_HEIGHT, paddingLeft: 14, paddingRight: 6,
-      backgroundColor: tokens.v2.surface1, borderBottomWidth: 1, borderBottomColor: tokens.v2.border }}>
-      <Icon name={kind.icon} size={15} color={tokens.foregroundMuted} />
-      <Text selectable={false} numberOfLines={1} style={[muted, { fontWeight: "500", flexShrink: 1 }]}>
-        {pick(zh, kind.zh, kind.en)}
-        {writing ? <Text style={muted}>{pick(zh, " · 正在写…", " · Writing…")}</Text> : length ? <Text style={muted}>{` · ${length}`}</Text> : null}
-      </Text>
-      <View style={{ flex: 1 }} />
-      {!writing && link ? <HeaderButton icon="ExternalLink" label={pick(zh, "用邮件打开", "Open in Mail")} onPress={() => openLink(link)} context={context} /> : null}
-      {!writing && body ? <CopyButton text={body} tokens={tokens} label={pick(zh, "复制", "Copy")} showLabel /> : null}
-    </View>
-    {fields.length ? <View style={{ paddingHorizontal: 16, paddingVertical: 4, borderBottomWidth: 1, borderBottomColor: tokens.v2.border }}>
-      {fields.map(([label, value], index) => <View key={label} style={{ flexDirection: "row", gap: 12, paddingVertical: 6,
-        borderTopWidth: index ? 1 : 0, borderTopColor: tokens.v2.surface2 }}>
-        <Text selectable={false} style={[muted, { width: 52, lineHeight: metrics.bodyLineHeight }]}>{label}</Text>
-        <Text selectable {...selectionColorProps()} style={[textStyle, { flex: 1, fontSize: metrics.bodySize - 1 }, label === pick(zh, "主题", "Subject") && { fontWeight: "600" }]}>{value}</Text>
-      </View>)}
-    </View> : null}
-    {sections.length > 1 ? <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, paddingHorizontal: 14, paddingTop: 10 }}>
-      {sections.map((item, index) => {
-        const selected = item === section;
-        return <Pressable key={index} accessibilityRole="tab" accessibilityState={{ selected }} onPress={() => setTone(index)}
-          style={{ height: 28, paddingHorizontal: 12, borderRadius: 14, justifyContent: "center",
-            backgroundColor: selected ? tokens.foreground : tokens.v2.surface2 }}>
-          <Text selectable={false} style={{ fontFamily: tokens.fontUi, fontSize: metrics.bodySize - 2, fontWeight: selected ? "500" : "400",
-            color: selected ? tokens.surface0 : tokens.foregroundMuted }}>{item.label}</Text>
-        </Pressable>;
-      })}
-    </View> : null}
-    <View style={{ overflow: "hidden", maxHeight: folded ? limit : undefined }}>
-      <View testID="codex-writing-body" onLayout={onLayout} style={{ paddingHorizontal: 18, paddingTop: 14, paddingBottom: 16, gap: 10 }}>
-        {titled ? <MarkdownProse context={context} style={[textStyle, { fontSize: metrics.bodySize + 3, lineHeight: metrics.bodyLineHeight + 4, fontWeight: "600" }]}
-          text={titled.title} /> : null}
-        {section ? renderTokens(titled ? titled.rest : section.tokens, `t${Math.min(tone, sections.length - 1)}`) : null}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, height: WRITING_HEADER_HEIGHT, paddingLeft: 14, paddingRight: 6,
+        backgroundColor: tokens.v2.surface1, borderBottomWidth: 1, borderBottomColor: tokens.v2.border }}>
+        <Icon name={kind.icon} size={15} color={tokens.foregroundMuted} />
+        <Text selectable={false} numberOfLines={1} style={[muted, { fontWeight: "500", flexShrink: 1 }]}>
+          {pick(zh, kind.zh, kind.en)}
+          {writing ? <Text style={muted}>{pick(zh, " · 正在写…", " · Writing…")}</Text> : length ? <Text style={muted}>{` · ${length}`}</Text> : null}
+        </Text>
+        <View style={{ flex: 1 }} />
+        <TimelineToolbarContext.Provider value>
+          {!writing && link ? <ToolbarButton timelineAction icon="ExternalLink" label={pick(zh, "用邮件打开", "Open in Mail")} onPress={() => openLink(link)} tokens={tokens} /> : null}
+          {!writing && inline && body ? <InlineTranslateButtonWithTokens state={inline} tokens={tokens} testID="codex-writing-translate" timeline /> : null}
+          {!writing && body ? <CopyButton timelineAction text={body} tokens={tokens} label={pick(zh, "复制", "Copy")} /> : null}
+        </TimelineToolbarContext.Provider>
       </View>
-      {folded ? <View pointerEvents="none" style={{ position: "absolute", left: 0, right: 0, bottom: 0 }}>
-        {fades.map((color, index) => color ? <View key={index} style={{ height: FADE_STEP, backgroundColor: color }} /> : null)}
+      {fields.length ? <View style={{ paddingHorizontal: 16, paddingVertical: 4, borderBottomWidth: 1, borderBottomColor: tokens.v2.border }}>
+        {fields.map(([label, value], index) => <View key={label} style={{ flexDirection: "row", gap: 12, paddingVertical: 6,
+          borderTopWidth: index ? 1 : 0, borderTopColor: tokens.v2.surface2 }}>
+          <Text selectable={false} style={[muted, { width: 52, lineHeight: metrics.bodyLineHeight }]}>{label}</Text>
+          <Text selectable {...selectionColorProps()} style={[textStyle, { flex: 1, fontSize: metrics.bodySize - 1 }, label === pick(zh, "主题", "Subject") && { fontWeight: "600" }]}>{value}</Text>
+        </View>)}
       </View> : null}
-    </View>
-    {foldable ? <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(!expanded)}
-      style={{ height: 40, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, borderTopWidth: 1, borderTopColor: tokens.v2.border }}>
-      <Text selectable={false} style={muted}>{expanded ? pick(zh, "收起", "Show less") : pick(zh, "展开全文", "Show all")}</Text>
-      <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={14} color={tokens.foregroundMuted} />
-    </Pressable> : null}
-  </View>;
+      {sections.length > 1 ? <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, paddingHorizontal: 14, paddingTop: 10 }}>
+        {sections.map((item, index) => {
+          const selected = item === section;
+          return <Pressable key={index} accessibilityRole="tab" accessibilityState={{ selected }} onPress={() => setTone(index)}
+            style={{ height: 28, paddingHorizontal: 12, borderRadius: 14, justifyContent: "center",
+              backgroundColor: selected ? tokens.foreground : tokens.v2.surface2 }}>
+            <Text selectable={false} style={{ fontFamily: tokens.fontUi, fontSize: metrics.bodySize - 2, fontWeight: selected ? "500" : "400",
+              color: selected ? tokens.surface0 : tokens.foregroundMuted }}>{item.label}</Text>
+          </Pressable>;
+        })}
+      </View> : null}
+      <View style={{ overflow: "hidden", maxHeight: folded ? limit : undefined }}>
+        <View testID="codex-writing-body" onLayout={onLayout} style={{ paddingHorizontal: 18, paddingTop: 14, paddingBottom: 16, gap: 10 }}>
+          {inline ? <InlineTranslationNoticeWithTokens state={inline} tokens={tokens} /> : null}
+          {titled ? <MarkdownProse context={context} style={[textStyle, { fontSize: metrics.bodySize + 3, lineHeight: metrics.bodyLineHeight + 4, fontWeight: "600" }]}
+            text={titled.title} /> : null}
+          {visibleTokens ? renderTokens(titled ? titled.rest : visibleTokens, `t${Math.min(tone, sections.length - 1)}`) : null}
+        </View>
+        {folded ? (
+          <View
+            testID="codex-writing-fade"
+            pointerEvents="none"
+            style={[{ position: "absolute", left: 0, right: 0, bottom: 0, height: FADE_HEIGHT }, fadeGradientStyle(tokens.surface0, "to bottom")]}
+          />
+        ) : null}
+      </View>
+      {foldable ? <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(!expanded)}
+        style={{ height: 40, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, borderTopWidth: 1, borderTopColor: tokens.v2.border }}>
+        <Text selectable={false} style={muted}>{expanded ? pick(zh, "收起", "Show less") : pick(zh, "展开全文", "Show all")}</Text>
+        <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={14} color={tokens.foregroundMuted} />
+      </Pressable> : null}
+    </View>;
+  };
+  return <MarkdownCardTranslation text={body} streaming={writing}>{renderCard}</MarkdownCardTranslation>;
 }
 
 // ---------------------------------------------------------------------------
 // Output files
 
-interface FileKind { id: string; icon: string; zh: string; en: string }
+interface FileKind { id: FileGlyph; zh: string; en: string }
 
 const KINDS: Array<[RegExp, FileKind]> = [
-  [/^pdf$/, { id: "pdf", icon: "FileText", zh: "PDF 文档", en: "PDF document" }],
-  [/^(docx?|odt|rtf|pages)$/, { id: "document", icon: "FileText", zh: "Word 文档", en: "Word document" }],
-  [/^(xlsx?|xlsm|csv|tsv|numbers|ods)$/, { id: "spreadsheet", icon: "Sheet", zh: "电子表格", en: "Spreadsheet" }],
-  [/^(pptx?|key|odp)$/, { id: "presentation", icon: "Presentation", zh: "演示文稿", en: "Presentation" }],
-  [/^(png|jpe?g|gif|webp|avif|bmp|ico|svg|heic|tiff?)$/, { id: "image", icon: "Image", zh: "图片", en: "Image" }],
-  [/^(zip|tar|gz|tgz|bz2|xz|7z|rar)$/, { id: "archive", icon: "FileArchive", zh: "压缩包", en: "Archive" }],
-  [/^(mp4|mov|m4v|webm|mkv|avi)$/, { id: "video", icon: "FileVideo", zh: "视频", en: "Video" }],
-  [/^(mp3|wav|m4a|aac|flac|ogg)$/, { id: "audio", icon: "FileAudio", zh: "音频", en: "Audio" }],
+  [/^pdf$/, { id: "pdf", zh: "PDF 文档", en: "PDF document" }],
+  [/^(docx?|odt|rtf|pages)$/, { id: "document", zh: "Word 文档", en: "Word document" }],
+  [/^(xlsx?|xlsm|csv|tsv|numbers|ods)$/, { id: "spreadsheet", zh: "电子表格", en: "Spreadsheet" }],
+  [/^(pptx?|key|odp)$/, { id: "presentation", zh: "演示文稿", en: "Presentation" }],
+  [/^(png|jpe?g|gif|webp|avif|bmp|ico|svg|heic|tiff?)$/, { id: "image", zh: "图片", en: "Image" }],
+  [/^(zip|tar|gz|tgz|bz2|xz|7z|rar)$/, { id: "archive", zh: "压缩包", en: "Archive" }],
+  [/^(mp4|mov|m4v|webm|mkv|avi)$/, { id: "video", zh: "视频", en: "Video" }],
+  [/^(mp3|wav|m4a|aac|flac|ogg)$/, { id: "audio", zh: "音频", en: "Audio" }],
 ];
 const ARTIFACT_KINDS: Record<string, FileKind> = {
-  document: { id: "document", icon: "FileText", zh: "文档", en: "Document" },
-  spreadsheet: { id: "spreadsheet", icon: "Sheet", zh: "电子表格", en: "Spreadsheet" },
-  workbook: { id: "spreadsheet", icon: "Sheet", zh: "电子表格", en: "Spreadsheet" },
-  presentation: { id: "presentation", icon: "Presentation", zh: "演示文稿", en: "Presentation" },
-  image: { id: "image", icon: "Image", zh: "图片", en: "Image" },
+  document: { id: "document", zh: "文档", en: "Document" },
+  spreadsheet: { id: "spreadsheet", zh: "电子表格", en: "Spreadsheet" },
+  workbook: { id: "spreadsheet", zh: "电子表格", en: "Spreadsheet" },
+  presentation: { id: "presentation", zh: "演示文稿", en: "Presentation" },
+  image: { id: "image", zh: "图片", en: "Image" },
 };
 
 export function fileKind(name: string, artifactKind?: string): FileKind {
@@ -220,10 +224,10 @@ export function fileKind(name: string, artifactKind?: string): FileKind {
   const extension = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
   for (const [pattern, kind] of KINDS) if (pattern.test(extension)) return kind;
   if (artifactKind && ARTIFACT_KINDS[artifactKind]) return ARTIFACT_KINDS[artifactKind]!;
-  if (extension && previewsAsText(name)) return { id: "text", icon: "FileText", zh: "文本", en: "Text" };
+  if (extension && previewsAsText(name)) return { id: "text", zh: "文本", en: "Text" };
   return extension
-    ? { id: "file", icon: "File", zh: `${extension.toUpperCase()} 文件`, en: `${extension.toUpperCase()} file` }
-    : { id: "file", icon: "File", zh: "文件", en: "File" };
+    ? { id: "file", zh: `${extension.toUpperCase()} 文件`, en: `${extension.toUpperCase()} file` }
+    : { id: "file", zh: "文件", en: "File" };
 }
 
 function parentOf(path: string): string | null {
@@ -233,28 +237,62 @@ function parentOf(path: string): string | null {
 
 
 const FILE_ACTION_METRICS = { button: 32, icon: 16 };
+const FILE_CONTENT_START = 56;
+type FileLayout = "desktop" | "phone" | "tablet" | "narrow-tablet";
+type FileAction = { key: string; icon: string; label: string; onSelect(): void };
 
-/** A file row's action: the toolbar's icon button, so a resting pointer shows its name. */
-function ActionButton({ icon, label, onPress, context }: { icon: string; label: string; onPress(): void; context: RenderContext }) {
-  return <ToolbarMetricsContext.Provider value={FILE_ACTION_METRICS}>
-    <ToolbarItem label={label} onPress={onPress} tokens={context.tokens} hitSlop={6} buttonStyle={{ borderRadius: 6 }}>
-      <Icon name={icon} size={FILE_ACTION_METRICS.icon} color={context.tokens.foregroundMuted} />
-    </ToolbarItem>
-  </ToolbarMetricsContext.Provider>;
+function FileActions({ actions, layout, tokens, fill, hovered, visible }: {
+  actions: FileAction[];
+  layout: FileLayout;
+  tokens: RenderContext["tokens"];
+  fill: string;
+  hovered: boolean;
+  visible: boolean;
+}) {
+  const reduced = useReducedMotion();
+  const desktop = layout === "desktop";
+  const stacked = layout === "narrow-tablet";
+  const overlay = {
+    position: "absolute", right: 8, top: 0, bottom: 0, zIndex: 1,
+    opacity: visible ? 1 : 0,
+    transitionProperty: "opacity", transitionDuration: reduced || (visible && !hovered) ? "0ms" : "120ms",
+  } as ViewStyle;
+  return <View testID="codex-file-actions"
+    pointerEvents={desktop && !visible ? "none" : "box-none"}
+    style={[{ flexDirection: "row", alignItems: "center", gap: 4 },
+      desktop ? overlay : { marginRight: 8 },
+      stacked && { flexWrap: "wrap", marginLeft: FILE_CONTENT_START, paddingBottom: 8 }]}>
+    {desktop ? <View pointerEvents="none" style={{
+      position: "absolute", top: 0, bottom: 0, left: -24, right: -8,
+      backgroundImage: `linear-gradient(to right, ${colorWithAlpha(fill, 0)}, ${fill} 24px, ${fill})`,
+    } as ViewStyle} /> : null}
+    <ToolbarMetricsContext.Provider value={FILE_ACTION_METRICS}>
+      {actions.map(({ key, label, icon, onSelect }) => desktop
+        ? <ToolbarButton key={key} label={label} icon={icon} onPress={onSelect} tokens={tokens} timelineAction />
+        : <ToolbarItem key={key} label={label} onPress={onSelect}
+          tokens={tokens} buttonStyle={{ borderRadius: 6, ...(stacked ? { width: "auto", paddingHorizontal: 6 } : {}) }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+            <Icon name={icon} size={16} color={tokens.foregroundMuted} />
+            {stacked ? <Text style={{ color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: 12 }}>{label}</Text> : null}
+          </View>
+        </ToolbarItem>)}
+    </ToolbarMetricsContext.Provider>
+  </View>;
 }
 
-function FileRow({ token, context, first }: { token: CodexToken; context: RenderContext; first: boolean }) {
+function FileRow({ token, context, first, layout, pointer }: {
+  token: CodexToken; context: RenderContext; first: boolean; layout: FileLayout; pointer: boolean;
+}) {
   const { tokens, metrics } = context;
   const zh = useZh();
   const paths = useContext(PathContext);
-  const fallbackHome = useHomeDirectory(paths.home === undefined);
+  const fallbackHome = useHomeDirectory(paths.home === undefined && !paths.foreign);
   const home = paths.home ?? fallbackHome;
-  const capabilities = useInputCapabilities();
   const { copy } = useCopy();
-  const preview = useFilePreview(context);
-  // DOM hover covers the row and its action buttons; RNW's nested Pressables end the row's synthetic hover.
   const rowRef = useRef<View>(null);
   const { hovered, hoverProps } = useHover(rowRef);
+  const { visible, focusProps } = useTimelineActionVisibility(hovered);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const raw = token.attrs.path!;
   const target = token.target ?? "local";
   const local = target === "local" ? codexPath(raw) : null;
@@ -262,59 +300,108 @@ function FileRow({ token, context, first }: { token: CodexToken; context: Render
   const name = target === "url" ? urlFileName(raw) : codexFileName(local ?? raw);
   const kind = fileKind(name, token.attrs.artifact_kind);
   const stat = useFileStat(absolute, paths.cwd ?? "");
-  const image = useImageFile(absolute !== null && kind.id === "image" && isImagePath(absolute) ? absolute : undefined, null);
+  const image = useImageFile(absolute !== null && kind.id === "image" && isImagePath(absolute) ? absolute : undefined, paths.cwd ?? null);
+  const preview = useFilePreview(context);
   const missing = stat?.exists === false;
-  const reveal = context.onRevealPath ?? paths.reveal;
-  const touch = capabilities.touch && !capabilities.hover;
+  // Another machine's file: nothing reveals it here; the row copies its path.
+  const reveal = paths.foreign ? undefined : context.onRevealPath ?? paths.reveal;
+  const phone = layout === "phone";
+  const desktop = layout === "desktop";
+  const stacked = layout === "narrow-tablet";
   const folder = absolute === null ? null : parentOf(absolute);
   const where = target === "url" ? (() => { try { return new URL(raw).host; } catch { return null; } })()
-    : folder === null ? null : formatPath(folder, { roots: paths.roots, cwd: paths.cwd, home, mode: paths.mode }).displayPath;
-  const meta = missing
-    ? [pick(zh, "文件已不在原位置", "No longer at this path"), where]
-    : [pick(zh, kind.zh, kind.en), stat?.bytes != null ? fileSize(stat.bytes) : null, touch ? null : where];
+    : folder !== null && !phone ? formatPath(folder, { roots: paths.roots, cwd: paths.cwd, home, mode: paths.mode }).displayPath : null;
+  const dot = name.lastIndexOf(".");
+  const extension = dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toUpperCase() : pick(zh, kind.zh, kind.en);
+  const meta = missing ? pick(zh, "文件已不在原位置", "No longer at this path")
+    : [extension, stat?.bytes != null ? fileSize(stat.bytes) : null].filter(Boolean).join(" · ");
+  const copyLabel = target === "url" ? pick(zh, "复制链接", "Copy link") : pick(zh, "复制路径", "Copy path");
+  const copyPath = () => void copy(absolute ?? raw, { feedback: "toast", label: copyLabel });
   const open = () => {
-    if (target === "url") return openLink(raw);
+    if (target === "url") return openLink(raw, context.links?.openBrowserBeside);
     if (absolute === null || missing) return;
     if (preview?.(absolute)) return;
-    if (touch || !reveal) void copy(absolute, { feedback: "toast", label: pick(zh, "复制路径", "Copy path") });
+    if (!pointer || !reveal) copyPath();
     else reveal(absolute);
   };
+  const actions: FileAction[] = [];
+  if (!missing) {
+    const openLabel = pick(zh, "打开", "Open");
+    if (target === "url") actions.push({ key: "open", icon: "ExternalLink", label: openLabel, onSelect: open });
+    if (absolute !== null && !desktop && preview && previewsAsText(absolute)) {
+      actions.push({ key: "preview", icon: "Eye", label: pick(zh, "预览", "Preview"), onSelect: open });
+    } else if (absolute !== null && reveal) {
+      actions.push({ key: "open", icon: "ExternalLink", label: openLabel, onSelect: () => reveal(absolute) });
+    }
+    if (folder !== null && reveal) actions.push({
+      key: "folder", icon: "FolderOpen", label: pick(zh, "打开所在文件夹", "Open folder"), onSelect: () => reveal(folder),
+    });
+  }
+  if (target !== "name") actions.push({ key: "copy", icon: "Copy", label: copyLabel, onSelect: copyPath });
   const pressable = target === "url" || (absolute !== null && !missing);
-  const copyPath = () => void copy(absolute ?? raw, { feedback: "toast", label: pick(zh, "复制路径", "Copy path") });
-  const showActions = !touch && (hovered || missing) && target !== "name";
-  return <Pressable testID="codex-file-output" accessibilityRole={pressable ? "link" : undefined} accessibilityLabel={name}
-    ref={rowRef} disabled={!pressable} onPress={open} {...(Platform.OS === "web" ? null : hoverProps)}
-    style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: FILE_ROW_PADDING, paddingLeft: 10, paddingRight: 8,
-      borderTopWidth: first ? 0 : 1, borderTopColor: tokens.v2.border,
-      backgroundColor: pressable && (pressed || hovered) ? tokens.v2.surface1 : "transparent" })}>
-    {image?.dataUri && !missing
-      ? <Image source={{ uri: image.dataUri }} resizeMode="cover" accessibilityIgnoresInvertColors
-        style={{ width: FILE_ICON_BOX, height: FILE_ICON_BOX, borderRadius: 6, borderWidth: 1, borderColor: tokens.v2.border }} />
-      : <View style={{ width: FILE_ICON_BOX, height: FILE_ICON_BOX, borderRadius: 8, alignItems: "center", justifyContent: "center",
-        backgroundColor: missing ? tokens.v2.surface1 : tokens.v2.surface2 }}>
-        <Icon name={missing ? "FileX" : target === "url" ? "Globe" : kind.icon} size={20} color={tokens.foregroundMuted} />
-      </View>}
-    <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-      <Text selectable={false} numberOfLines={1} ellipsizeMode="middle" style={{ color: missing ? tokens.foregroundMuted : tokens.foreground,
-        fontFamily: tokens.fontUi, fontSize: metrics.bodySize, lineHeight: metrics.bodyLineHeight - 2, fontWeight: "500" }}>{name}</Text>
-      <Text selectable={false} numberOfLines={1} style={{ color: tokens.foregroundMuted, fontFamily: tokens.fontUi, fontSize: metrics.bodySize - 3, lineHeight: metrics.bodyLineHeight - 6 }}>
-        {meta.filter(Boolean).join(" · ")}
-      </Text>
+  const hoverFill = mix(tokens.surface0, tokens.foreground, 0.04);
+  const metaStyle = { color: tokens.foregroundMuted, fontFamily: tokens.fontUi,
+    fontSize: metrics.bodySize - 3, lineHeight: metrics.bodyLineHeight - 6 };
+  const fileActions = actions.length > 0 && !phone
+    ? <FileActions actions={actions} layout={layout} tokens={tokens} fill={hovered ? hoverFill : tokens.surface0} hovered={hovered} visible={visible} />
+    : null;
+
+  return <View ref={rowRef} testID="codex-file-row" {...(desktop ? focusProps : {})}
+    style={{ backgroundColor: hovered && desktop ? hoverFill : tokens.surface0 }}>
+    {!first ? <View testID="codex-file-divider" pointerEvents="none"
+      style={{ position: "absolute", top: 0, left: FILE_CONTENT_START, right: 0, height: 1, backgroundColor: tokens.v2.border }} /> : null}
+    <View style={{ flexDirection: "row", alignItems: "center" }}>
+      <Pressable testID="codex-file-output" accessibilityRole={pressable ? "link" : undefined} accessibilityLabel={name}
+        disabled={!pressable} onPress={open} {...(Platform.OS === "web" ? {} : hoverProps)}
+        style={({ pressed }) => ({ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "flex-start", gap: 12,
+          paddingVertical: FILE_ROW_PADDING, paddingLeft: 12, paddingRight: 8,
+          backgroundColor: pressed ? tokens.v2.surface1 : "transparent" })}>
+        {image?.dataUri && !missing
+          ? <Image testID="codex-file-thumbnail" source={{ uri: image.dataUri }} resizeMode="cover" accessibilityIgnoresInvertColors
+            style={{ width: FILE_ICON_BOX, height: FILE_ICON_BOX, borderRadius: 6, borderWidth: 1, borderColor: tokens.v2.border }} />
+          : <CodexFileIcon kind={missing ? "missing" : target === "url" ? "link" : kind.id} tokens={tokens} />}
+        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+          <Text testID="codex-file-name" selectable={false} numberOfLines={2} ellipsizeMode="tail"
+            style={{ color: missing ? tokens.foregroundMuted : tokens.foreground, fontFamily: tokens.fontUi,
+              fontSize: metrics.bodySize, lineHeight: metrics.bodyLineHeight - 2, fontWeight: "500",
+              ...(Platform.OS === "web" ? { overflowWrap: "anywhere" } : {}) }}>{name}</Text>
+          <View style={{ flexDirection: "row" }}>
+            <Text selectable={false} numberOfLines={1} style={missing ? [metaStyle, { color: tokens.warning, flexShrink: 1 }] : metaStyle}>{meta}</Text>
+            {where ? <Text selectable={false} numberOfLines={1} ellipsizeMode="middle" style={[metaStyle, { flexShrink: 1 }]}>{` · ${where}`}</Text> : null}
+          </View>
+        </View>
+      </Pressable>
+      {phone && actions.length > 0 ? <Pressable testID="codex-file-menu-button" accessibilityRole="button"
+        accessibilityLabel={pick(zh, "文件操作", "File actions")} accessibilityState={{ expanded: menu !== null }}
+        onPress={(event) => {
+          const { pageX, pageY } = event.nativeEvent;
+          setMenu({ x: pageX, y: pageY });
+        }}
+        style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+        <Icon name="Ellipsis" size={16} color={tokens.foregroundMuted} />
+      </Pressable> : null}
+      {!desktop && !stacked ? fileActions : null}
     </View>
-    {showActions ? <View style={{ flexDirection: "row", gap: 2 }}>
-      {!missing && target === "local" && reveal && absolute !== null ? <ActionButton icon="ExternalLink" label={pick(zh, "打开", "Open")} onPress={() => reveal(absolute)} context={context} /> : null}
-      {!missing && target === "url" ? <ActionButton icon="ExternalLink" label={pick(zh, "打开", "Open")} onPress={() => openLink(raw)} context={context} /> : null}
-      {!missing && reveal && folder !== null ? <ActionButton icon="FolderOpen" label={pick(zh, "打开所在文件夹", "Open folder")} onPress={() => reveal(folder)} context={context} /> : null}
-      <ActionButton icon="Copy" label={target === "url" ? pick(zh, "复制链接", "Copy link") : pick(zh, "复制路径", "Copy path")} onPress={copyPath} context={context} />
-    </View> : null}
-  </Pressable>;
+    {desktop || stacked ? fileActions : null}
+    {menu ? <PointMenu point={menu} sections={[{ key: "file", items: actions }]} theme={tokens.hostTheme} width={240}
+      closeLabel={pick(zh, "关闭菜单", "Close menu")} testID="codex-file-menu" onClose={() => setMenu(null)} /> : null}
+  </View>;
 }
 
-/** One or more output files, one row each, in one frame. */
 export function CodexFileGroup({ files, context }: { files: readonly CodexToken[]; context: RenderContext }) {
-  return <View testID="codex-file-group" style={{ alignSelf: "flex-start", width: "100%", maxWidth: 560, borderWidth: 1,
-    borderColor: context.tokens.v2.border, borderRadius: 8, overflow: "hidden" }}>
-    {files.map((file, index) => <FileRow key={index} token={file} context={context} first={index === 0} />)}
+  const window = useWindowDimensions();
+  const input = useInputCapabilities();
+  const screen = Platform.OS === "android" ? Dimensions.get("screen") : window;
+  const desktop = Platform.OS === "web" && input.hover;
+  const tablet = !desktop && (Platform.OS === "ios" && Platform.isPad
+    || Math.min(screen.width, screen.height) >= DETAILS_BREAKPOINTS.drawerEnter);
+  const [wide, setWide] = useState(false);
+  const layout = desktop ? "desktop" : tablet ? wide ? "tablet" : "narrow-tablet" : "phone";
+  const onLayout = (event: LayoutChangeEvent) => setWide(event.nativeEvent.layout.width > 420);
+  return <View testID="codex-file-group" onLayout={tablet ? onLayout : undefined}
+    style={{ alignSelf: "flex-start", width: desktop ? 440 : "100%", maxWidth: tablet ? 560 : "100%", borderWidth: 1,
+      borderColor: context.tokens.v2.border, borderRadius: 8, overflow: "hidden" }}>
+    {files.map((file, index) => <FileRow key={index} token={file} context={context} first={index === 0} layout={layout} pointer={input.hover} />)}
   </View>;
 }
 

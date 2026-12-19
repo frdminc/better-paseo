@@ -5,7 +5,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTitleGenerator, registerTitleGeneration } from "../../server/tasks/title-generation";
 import { helperRestrictionsFor, restrictedHelperConfig } from "../../server/helper-restrictions";
-import { DEFAULT_TITLE_PROMPT, titleGenerationSettingsSchema, titleModelsRpc } from "../../shared/title-generation";
+import { DEFAULT_TITLE_PROMPT, titleGenerationSettingsSchema, titleLanguageRpc, titleModelsRpc } from "../../shared/title-generation";
 
 // Codex helpers read the user's Codex config; keep tests off the real one.
 beforeEach(() => { vi.stubEnv("CODEX_HOME", "/nonexistent/better-paseo-test-codex-home"); });
@@ -91,24 +91,12 @@ describe("background title generation", () => {
     f.start();
     expect(await f.settle()).toEqual({ state: "done", title: "Updated 中文 title" });
   });
-  it.each([["zh", "Chinese"], ["en", "English"]] as const)("prefers the %s interface language for the default prompt", async (language, name) => {
-    const f = await fixture();
-    f.values.prompt = DEFAULT_TITLE_PROMPT;
-    f.service.setLanguage(language);
-    f.start();
-    expect(await f.settle()).toMatchObject({ state: "done" });
-    expect(f.run.mock.calls[0]![0]).toContain(`Prefer ${name}, the user's interface language.`);
-    expect(f.run.mock.calls[0]![0]).not.toContain("Use the language of the first user message.");
-  });
-
-  it("updates the preferred language and leaves custom language instructions in control", async () => {
+  it("passes custom language instructions unchanged for previews", async () => {
     const f = await fixture();
     f.values.prompt = "Write the title in Japanese.";
-    f.service.setLanguage("zh");
-    f.service.setLanguage("en");
     f.start("preview");
     expect(await f.settle("preview")).toMatchObject({ state: "done" });
-    expect(f.run.mock.calls[0]![0]).toContain("Prefer English, the user's interface language, unless the following custom instructions specify a language.\n\nWrite the title in Japanese.");
+    expect(f.run.mock.calls[0]![0].split("\n\n")[0]).toBe(f.values.prompt);
   });
 
   it.each(["apply", "preview"] as const)("rejects a recycled workspace before reading history or creating a helper (%s)", async (mode) => {
@@ -638,13 +626,22 @@ describe("title when the first message starts", () => {
     expect(f.refresh).not.toHaveBeenCalled();
   });
 
-  it("uses the synced interface language for automatic generation", async () => {
-    const f = await first();
+  it("keeps the first message language when legacy clients sync conflicting locales", async () => {
+    const text = "修复 Markdown 链接样式";
+    const f = await first([{ turnId: "t1", item: { type: "user_message", text } }]);
     f.values.prompt = DEFAULT_TITLE_PROMPT;
-    f.service.setLanguage("zh");
-    expect(await f.started()).toBe(true);
-    expect(await f.settle()).toMatchObject({ state: "done" });
-    expect(f.run.mock.calls[0]![0]).toContain("Prefer Chinese, the user's interface language.");
+    f.original.agent.title = text;
+    vi.stubEnv("PASEO_HOME", f.directory);
+    const handle = vi.fn();
+    const addHook = vi.fn();
+    registerTitleGeneration({ registerSettings: () => ({ read: f.read }), handle, addHook } as unknown as Parameters<typeof registerTitleGeneration>[0], f.rename, f.canRename, f.deleteHelper);
+    const sync = handle.mock.calls.find(([contract]) => contract.name === titleLanguageRpc.name)![1];
+    expect(sync({ language: "zh" })).toEqual({ ok: true });
+    expect(sync({ language: "en" })).toEqual({ ok: true });
+    const start = addHook.mock.calls.find(([name]) => name === "agent.turn.before")![1];
+    await start({ agent: { ...f.original.agent, id: "source", cwd: "/projects/app" }, turnId: "t1" }, { paseo: f.api });
+    await expect.poll(() => f.rename.mock.calls.length, { timeout: 3000 }).toBe(1);
+    expect(f.run.mock.calls[0]![0]).toBe(`${DEFAULT_TITLE_PROMPT}\n\n${JSON.stringify({ messages: [{ role: "user_message", text }] })}`);
   });
 
   it("updates the workspace only when its current name matches the original task title", async () => {
@@ -712,6 +709,74 @@ describe("title when the first message starts", () => {
       entries: [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: FIRST_PROMPT } }] } as never);
     expect(await f.started()).toBe(true);
     expect(await f.settle()).toMatchObject({ state: "done" });
+  });
+
+  it("waits briefly when turn-start fires before the first prompt lands in the timeline", async () => {
+    const f = await first([]);
+    f.timeline
+      .mockResolvedValueOnce({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null, entries: [] } as never)
+      .mockResolvedValueOnce({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null, entries: [] } as never)
+      .mockResolvedValue({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null,
+        entries: [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: FIRST_PROMPT } }] } as never);
+    expect(await f.started()).toBe(true);
+    expect(await f.settle()).toMatchObject({ state: "done" });
+    expect(f.timeline).toHaveBeenCalledTimes(3);
+    expect(f.delay).toHaveBeenCalledWith(250);
+    expect(f.rename).toHaveBeenCalledExactlyOnceWith("source", "Updated 中文 title");
+  });
+
+  it("re-checks the title after waiting for the first prompt so manual renames win", async () => {
+    const f = await first([]);
+    f.timeline
+      .mockResolvedValueOnce({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null, entries: [] } as never)
+      .mockResolvedValue({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null,
+        entries: [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: FIRST_PROMPT } }] } as never);
+    f.delay.mockImplementationOnce(async () => { f.original.agent.title = "Named while waiting"; });
+    expect(await f.started()).toBe(false);
+    expect(f.workspace).not.toHaveBeenCalled();
+    expect(f.rename).not.toHaveBeenCalled();
+  });
+
+  it("does not poll when a first prompt already exists for a different turn", async () => {
+    const f = await first([{ turnId: "t1", item: { type: "user_message", text: FIRST_PROMPT } }]);
+    expect(await f.started("t2")).toBe(false);
+    expect(f.timeline).toHaveBeenCalledTimes(1);
+    expect(f.delay).not.toHaveBeenCalled();
+  });
+
+  it("stops after 20 poll attempts when the first prompt never lands and does not re-poll on later turns", async () => {
+    const f = await first([]);
+    expect(await f.started()).toBe(false);
+    expect(f.delay).toHaveBeenCalledTimes(20);
+    expect(f.timeline).toHaveBeenCalledTimes(21);
+    expect(await f.started("t2")).toBe(false);
+    expect(f.delay).toHaveBeenCalledTimes(20);
+    expect(f.timeline).toHaveBeenCalledTimes(22);
+    expect(f.workspace).not.toHaveBeenCalled();
+  });
+  it("survives transient timeline read errors while polling for the first prompt", async () => {
+    const f = await first([]);
+    f.timeline
+      .mockRejectedValueOnce(new Error("transient read failure"))
+      .mockResolvedValue({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null,
+        entries: [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: FIRST_PROMPT } }] } as never);
+    expect(await f.started()).toBe(true);
+    expect(await f.settle()).toMatchObject({ state: "done" });
+    expect(f.delay).toHaveBeenNthCalledWith(1, 250);
+    expect(f.delay).toHaveBeenNthCalledWith(2, 1000);
+    expect(f.rename).toHaveBeenCalledExactlyOnceWith("source", "Updated 中文 title");
+  });
+
+  it("re-checks afterFirstReply after waiting for the first prompt", async () => {
+    const f = await first([]);
+    f.timeline
+      .mockResolvedValueOnce({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null, entries: [] } as never)
+      .mockResolvedValue({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null,
+        entries: [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: FIRST_PROMPT } }] } as never);
+    f.delay.mockImplementationOnce(async () => { f.values.afterFirstReply = false; });
+    expect(await f.started()).toBe(false);
+    expect(f.workspace).not.toHaveBeenCalled();
+    expect(f.rename).not.toHaveBeenCalled();
   });
 
   it("pages forward to the first user message", async () => {

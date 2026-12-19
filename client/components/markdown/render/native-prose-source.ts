@@ -1,12 +1,15 @@
 import { INCOMPLETE_IMAGE_PLACEHOLDER } from "remend";
 import type { Token, Tokens } from "../../../vendor/marked";
 import { decodeEntities, isPathLike, softBreaks } from "./text";
+import { inlineText } from "./inline-text";
 import { localImagePath, localPath } from "./local-path";
 import { lexBlock } from "../lex";
 import { parseWebLink } from "../../../tools/web-link";
 import { publicHost } from "../../../../shared/public-host";
+import { hasMentionInline, mentionLabel, normalizeMentionInlineBreaks, type MentionToken } from "../mention";
 
-export type ProseLink = { kind: "path" | "file" | "url"; target: string };
+export type ProseLink = { kind: "path" | "file" | "url"; target: string; copyLabel?: string };
+export const PROSE_CODE_PATH_PREFIX = "bc-prose://path/";
 export interface NativeProseSource {
   markdown: string;
   links: ProseLink[];
@@ -51,6 +54,17 @@ export function escapeProse(text: string): string {
   return text.replace(/[\\`*_[\]{}()<>#+.!|~&-]/g, "\\$&");
 }
 
+/**
+ * Escapes standalone raw prose so 4-space or tab indentation cannot turn into
+ * an indented code block container in GFM `EnrichedMarkdown`.
+ */
+export function escapeStandaloneProse(text: string): string {
+  return escapeProse(text).replace(/(^|\n)([ \t]+)/g, (_, lead: string, indent: string) => {
+    const expanded = indent.replace(/\t/g, "    ");
+    return expanded.length >= 4 ? lead + expanded.replace(/ /g, "\u00a0") : lead + indent;
+  });
+}
+
 function code(text: string): string {
   const width = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length)) + 1;
   const fence = "`".repeat(width);
@@ -79,34 +93,38 @@ function proseWriter(favicon?: FaviconPolicy) {
     const source = favicon?.(host);
     return source ? `\u2060![](${source})\u00a0` : "";
   };
-  const link = (label: string, kind: ProseLink["kind"], target: string) => {
-    const index = links.push({ kind, target }) - 1;
-    return `[${label}](bc-prose://${index})`;
+  const link = (label: string, kind: ProseLink["kind"], target: string, copyLabel?: string) => {
+    const index = links.push({ kind, target, copyLabel }) - 1;
+    const prefix = kind === "path" ? PROSE_CODE_PATH_PREFIX : "bc-prose://";
+    return `[${label}](${prefix}${index})`;
   };
   // Links are bold (the native link style has no weight): a label is wrapped
   // once, and `bold` drops the markers of a `strong` inside it.
-  const walk = (runs: readonly Token[] = [], bold = false): string => runs.map((token): string => {
+  const walk = (runs: readonly Token[] = [], bold = false): string => (normalizeMentionInlineBreaks(runs) ?? []).map((token): string => {
     switch (token.type) {
       case "text": return token.tokens ? walk(token.tokens, bold) : escapeProse(softBreaks(decodeEntities(token.text)));
       case "escape": return escapeProse(token.text);
       case "br": return "\n";
       case "html": return escapeProse(token.raw);
-      case "codespan": return isPathLike(token.text)
-        ? link(code(token.text), "path", token.text) : code(token.text);
+      case "mention": return escapeProse(mentionLabel(token as unknown as MentionToken));
+      case "codespan": {
+        const label = code(token.text);
+        return isPathLike(token.text) ? link(bold ? label : `**${label}**`, "path", token.text) : label;
+      }
       case "strong": return bold ? walk(token.tokens, true) : `**${walk(token.tokens, true)}**`;
       case "em": return `_${walk(token.tokens, bold)}_`;
       case "del": return `~~${walk(token.tokens, bold)}~~`;
       case "link": {
         const path = localPath(token.href);
         const label = bold ? walk(token.tokens, true) : `**${walk(token.tokens, true)}**`;
-        if (path !== null) return link(label, "file", path);
+        if (path !== null) return link(label, "file", path, inlineText(token.tokens));
         return lead(token.href) + link(label, "url", token.href);
       }
       case "image": {
         const label = escapeProse(token.text || token.href);
         if (token.href === INCOMPLETE_IMAGE_PLACEHOLDER) return label;
         const path = localPath(token.href);
-        return link(bold ? label : `**${label}**`, path === null ? "url" : "file", path ?? token.href);
+        return link(bold ? label : `**${label}**`, path === null ? "url" : "file", path ?? token.href, path === null ? undefined : token.text || token.href);
       }
       default: return escapeProse((token as Tokens.Generic).raw ?? "");
     }
@@ -119,13 +137,13 @@ export function nativeProseSource(tokens: readonly Token[], favicon?: FaviconPol
   return { markdown: writer.inline(tokens), links: writer.links, hosts: writer.hosts };
 }
 
-/** Local images retain their existing preview UI. */
+/** Local images and styled mentions retain their own renderers off iOS native prose. */
 export function hasCodexInline(tokens: readonly Token[]): boolean {
   return tokens.some((token) => token.type === "codex" || ("tokens" in token && token.tokens && hasCodexInline(token.tokens)));
 }
 
 export function nativeParagraphs(tokens: readonly Token[]): boolean {
-  return !hasCodexInline(tokens) && tokens.some((token) => token.type === "paragraph" || token.type === "text") && tokens.every((token) =>
+  return !hasCodexInline(tokens) && !hasMentionInline(tokens) && tokens.some((token) => token.type === "paragraph" || token.type === "text") && tokens.every((token) =>
     token.type === "space" || ((token.type === "paragraph" || token.type === "text") &&
       !token.tokens?.some((run) => run.type === "image" && localImagePath(run.href) !== null)));
 }

@@ -33,6 +33,7 @@ export function hostFooterUnderReply(entries: readonly Entry[], index: number, d
 
 export function continuesTurn(previous: Entry, next: Entry): boolean {
   if (previous.turnId !== undefined && next.turnId !== undefined) return previous.turnId === next.turnId;
+  if (previous.turnId === undefined && next.turnId !== undefined) return false;
   return next.item.type !== "user_message";
 }
 
@@ -91,7 +92,13 @@ export function startsTurn(previous: Entry, next: Entry, marks?: TurnMarks): boo
 
 export interface CompletedTurnFooter {
   turnId?: string;
+  /** Provider assistant message ID on the reply entry, used to match session-file model records. */
+  messageId?: string;
   usage?: NonNullable<PaseoAgent["lastUsage"]>;
+  /** Model active for this turn, when known from the turn record, session file, or host `turnMetrics`. */
+  model?: string | null;
+  /** Thinking level active for this turn; null means model default, undefined means unknown. */
+  thinkingOptionId?: string | null;
   /** The server's reference ID for this turn (`PREFIX-base36`), when references are on. */
   ref?: string;
   at: number;
@@ -105,6 +112,8 @@ export interface CompletedTurnFooter {
    * 0.17.5+) hangs right under it rather than under a later row of the turn.
    */
   endsTurn: boolean;
+  /** A second slot for the question. Only the mounted list knows whether it draws. */
+  trailingQuestion?: { callId: string; at: number };
 }
 
 export interface TurnFooterOptions {
@@ -145,8 +154,17 @@ export function completedTurnFooters(
     if (active) return;
     let reply: Entry | undefined;
     let replyIndex = -1;
+    let turnMetricModel: string | undefined;
     for (let index = start; index <= end; index++) {
       const entry = entries[index]!;
+      const metrics = (entry as { turnMetrics?: ReadonlyArray<{ label?: unknown; value?: unknown }> }).turnMetrics;
+      if (Array.isArray(metrics)) {
+        for (const metric of metrics) {
+          if (metric?.label === "Model" && typeof metric.value === "string" && metric.value.trim()) {
+            turnMetricModel = metric.value.trim();
+          }
+        }
+      }
       if (entry.item.type === "assistant_message" && entry.item.text.trim() &&
         !isAssistantPlaceholder(entry.item.text) && !parseSystemEnvelope(entry.item.text)) {
         reply = entry;
@@ -168,9 +186,24 @@ export function completedTurnFooters(
       startedAt = recorded ?? (firstAt < completedAt ? firstAt : NaN);
     }
     const duration = completedAt - startedAt;
-    result.push({ ...(turnId ? { turnId } : {}), at, text: reply.item.text, completedAt,
+    const messageId = reply.item.messageId;
+    // Codex may append the answer outside the finished turn with the original call id.
+    const tail = entries[end]!;
+    const question = tail.item;
+    const repeated = end === replyIndex + 1 && question.type === "tool_call" &&
+      question.name === "request_user_input_async" && !dropped?.(tail) &&
+      entries.slice(start, replyIndex).some(({ item }) => item.type === "tool_call" &&
+        item.name === question.name && item.callId === question.callId);
+    result.push({
+      ...(repeated ? { trailingQuestion: { callId: question.callId, at: completedAt } } : {}),
+      ...(turnId ? { turnId } : {}),
+      ...(messageId ? { messageId } : {}),
+      ...(turnMetricModel ? { model: turnMetricModel } : {}),
+      at, text: reply.item.text, completedAt,
       startedAt: Number.isFinite(duration) && duration >= 0 ? startedAt : null,
-      durationMs: Number.isFinite(duration) && duration >= 0 ? duration : null, endsTurn: hostFooterUnderReply(entries, replyIndex, dropped) });
+      durationMs: Number.isFinite(duration) && duration >= 0 ? duration : null,
+      endsTurn: hostFooterUnderReply(entries, replyIndex, dropped),
+    });
   };
   for (let index = 1; index < entries.length; index++) {
     if (startsTurn(entries[index - 1]!, entries[index]!, marks)) {

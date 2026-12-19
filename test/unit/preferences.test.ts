@@ -26,7 +26,6 @@ const V1 = {
   codeFont: "plain",
   frostedGlass: true,
   pointerGlow: true,
-  enhancedUserBubble: false,
   selectionActions: true,
   assistantMarkdown: true,
   markdownVariant: "compact",
@@ -34,10 +33,11 @@ const V1 = {
 };
 
 describe("preferences v2 defaults", () => {
-  it("keeps interactive reply handoff off until explicitly enabled", () => {
-    expect(DEFAULT_PREFERENCES.liveUiReplies).toBe(false);
-    expect(parsePreferences({}).liveUiReplies).toBe(false);
-    expect(parsePreferences({ liveUiReplies: "true" }).liveUiReplies).toBe(false);
+  it("hands interactive replies to the live renderer by default", () => {
+    expect(DEFAULT_PREFERENCES.liveUiReplies).toBe(true);
+    expect(parsePreferences({}).liveUiReplies).toBe(true);
+    expect(parsePreferences({ liveUiReplies: "true" }).liveUiReplies).toBe(true);
+    expect(parsePreferences({ liveUiReplies: false }).liveUiReplies).toBe(false);
     expect(storedPart(parsePreferences({ liveUiReplies: true })).liveUiReplies).toBe(true);
   });
   it("keeps turn reference IDs off, in the default folder, until set", () => {
@@ -101,18 +101,16 @@ describe("preferences v2 defaults", () => {
     // A record that already has the typed value ignores a leftover step.
     expect(parsePreferences({ hoverDelay: "2s", hoverDelaySeconds: 0.4 }).hoverDelaySeconds).toBe(0.4);
   });
-  it("starts previews wrapped, numbered and shaded and keeps an explicit choice", () => {
+  it("starts previews wrapped and numbered and keeps an explicit choice", () => {
     expect(DEFAULT_PREFERENCES.previewWrap).toBe(true);
     expect(DEFAULT_PREFERENCES.previewLineNumbers).toBe(true);
-    expect(DEFAULT_PREFERENCES.previewStripes).toBe(true);
-    const { previewWrap: _wrap, previewLineNumbers: _numbers, previewStripes: _stripes, ...older } = storedPart(DEFAULT_PREFERENCES);
-    expect(parsePreferences(older)).toMatchObject({ previewWrap: true, previewLineNumbers: true, previewStripes: true });
+    const { previewWrap: _wrap, previewLineNumbers: _numbers, ...older } = storedPart(DEFAULT_PREFERENCES);
+    expect(parsePreferences(older)).toMatchObject({ previewWrap: true, previewLineNumbers: true });
     expect(parsePreferences({ previewWrap: false }).previewWrap).toBe(false);
-    expect(parsePreferences({ previewLineNumbers: true, previewStripes: false }))
-      .toMatchObject({ previewLineNumbers: true, previewStripes: false });
-    expect(parsePreferences({ previewLineNumbers: false }).previewLineNumbers).toBe(false);
-    expect(parsePreferences({ previewLineNumbers: "yes", previewStripes: 0 }))
-      .toMatchObject({ previewLineNumbers: true, previewStripes: true });
+    const legacy = parsePreferences({ previewLineNumbers: false, previewStripes: false });
+    expect(legacy.previewLineNumbers).toBe(false);
+    expect(storedPart(legacy)).not.toHaveProperty("previewStripes");
+    expect(parsePreferences({ previewLineNumbers: "yes" }).previewLineNumbers).toBe(true);
   });
   it("follows Paseo for fonts and starts tools collapsed", () => {
     expect(DEFAULT_PREFERENCES).toMatchObject({
@@ -163,7 +161,6 @@ describe("v1 -> v2 migration", () => {
     expect(migrated).toEqual({
       ...DEFAULT_PREFERENCES,
       accent: "violet",
-      enhancedUserBubble: false,
       markdownVariant: "compact",
       uiFont: "host",
     });
@@ -303,18 +300,18 @@ describe("daemon-backed store (S5 fix round 1)", () => {
     expect(persist).toHaveBeenCalledWith(expect.objectContaining({ codeFontSize: 16 }));
     expect(persist.mock.calls[0]![0]).not.toHaveProperty("debugPerf");
   });
-  it("stores details size independently, reloads it and resets it to 13", async () => {
+  it("stores preview zoom independently and resets it to 100%", async () => {
     const { mod, local } = await freshModule();
     const persist = vi.fn();
     mod.setPreferencePersister(persist);
-    expect(mod.getEnhancerPreferences().detailsFontSize).toBe(13);
-    mod.updateEnhancerPreferences({ detailsFontSize: 18 });
+    expect(mod.getEnhancerPreferences().detailsZoomPercent).toBe(100);
+    mod.updateEnhancerPreferences({ detailsZoomPercent: 130 });
     mod.updateEnhancerPreferences({ codeFontSize: 22, blockFontSize: 20 });
-    expect(mod.getEnhancerPreferences().detailsFontSize).toBe(18);
-    expect(readStoredPreferences(local).detailsFontSize).toBe(18);
-    expect(persist).toHaveBeenLastCalledWith(expect.objectContaining({ detailsFontSize: 18 }));
+    expect(mod.getEnhancerPreferences().detailsZoomPercent).toBe(130);
+    expect(readStoredPreferences(local).detailsZoomPercent).toBe(130);
+    expect(persist).toHaveBeenLastCalledWith(expect.objectContaining({ detailsZoomPercent: 130 }));
     mod.resetEnhancerPreferences();
-    expect(mod.getEnhancerPreferences().detailsFontSize).toBe(13);
+    expect(mod.getEnhancerPreferences().detailsZoomPercent).toBe(100);
   });
   it("persists the hover choice to the daemon and reloads it from the cache", async () => {
     const { mod, local } = await freshModule();
@@ -339,10 +336,32 @@ describe("daemon-backed store (S5 fix round 1)", () => {
   });
 });
 
-describe("prompt bubble default", () => {
-  it("leaves prompts to Paseo's bubble, which keeps rewind and images", () => {
-    expect(DEFAULT_PREFERENCES.enhancedUserBubble).toBe(false);
-    expect(parsePreferences({}).enhancedUserBubble).toBe(false);
-    expect(parsePreferences({ enhancedUserBubble: true }).enhancedUserBubble).toBe(true);
+it("ignores a legacy prompt bubble opt-in without resetting other preferences", () => {
+  const parsed = parsePreferences({ enhancedUserBubble: true, assistantMarkdown: false });
+  expect(parsed).not.toHaveProperty("enhancedUserBubble");
+  expect(parsed.assistantMarkdown).toBe(false);
+});
+
+describe("reply footer default", () => {
+  it("shows the plugin reply footer by default and keeps it on for invalid values", () => {
+    expect(DEFAULT_PREFERENCES.showReplyFooter).toBe(true);
+    expect(parsePreferences({}).showReplyFooter).toBe(true);
+    for (const showReplyFooter of [null, "false", 0, 1, {}]) {
+      expect(preferencesSchema.parse({ showReplyFooter }).showReplyFooter).toBe(true);
+    }
+    expect(parsePreferences({ showReplyFooter: false }).showReplyFooter).toBe(false);
+    expect(storedPart(parsePreferences({ showReplyFooter: false })).showReplyFooter).toBe(false);
+  });
+});
+
+describe("table text selection default", () => {
+  it("keeps phone table cell text selection off by default and preserves opt-in", () => {
+    expect(DEFAULT_PREFERENCES.tableTextSelection).toBe(false);
+    expect(parsePreferences({}).tableTextSelection).toBe(false);
+    for (const tableTextSelection of [null, "true", 0, 1, {}]) {
+      expect(preferencesSchema.parse({ tableTextSelection }).tableTextSelection).toBe(false);
+    }
+    expect(parsePreferences({ tableTextSelection: true }).tableTextSelection).toBe(true);
+    expect(storedPart(parsePreferences({ tableTextSelection: true })).tableTextSelection).toBe(true);
   });
 });

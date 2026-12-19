@@ -37,7 +37,7 @@ function register(lastUsage: () => unknown, options: RegisterOptions = {}) {
   registerTurnUsageServer(server, ledger, () => clock, options.settings === undefined ? {} : {
     readSettings: async () => options.settings ?? null,
     ...(options.ensureRef ? { ensureRef: options.ensureRef } : {}),
-  });
+  }, { read: async () => [] });
   const refresh = vi.fn(async (): Promise<unknown> => ({ agent: { provider: "claude", status: "idle", capabilities: { supportsStreaming: true }, lastUsage: lastUsage(), labels: {}, ...options.snapshot } }));
   const refetch = vi.fn(async (): Promise<{ entries: Array<{ turnId: string; item: unknown }>; error: null }> => ({ entries: [], error: null }));
   const paseo = { agents: { ref: () => ({ refresh, timeline: { refetch } }) } };
@@ -148,11 +148,11 @@ describe("turn timing ledger", () => {
   it("keeps the timing when the usage read fails", async () => {
     const server = register(() => ({ outputTokens: 1 }));
     server.refresh.mockRejectedValueOnce(new Error("disconnected"));
+    server.refresh.mockRejectedValueOnce(new Error("disconnected"));
     server.start("t1", 500);
     await server.end("t1", "completed", 800);
     expect((await server.read({ agentId: "agent-a" })).turns).toEqual([{ turnId: "t1", startedAt: 500, endedAt: 800 }]);
   });
-
   it("answers each agent's latest turn, leaving out agents without one", async () => {
     const server = register(() => undefined);
     server.start("turn-1", 1000);
@@ -460,5 +460,53 @@ describe("turn references", () => {
     release();
     await ending;
     expect((await asked).turns).toEqual([{ turnId: "t1", endedAt: 1000, ref: "CLAUDE-1" }]);
+  });
+});
+
+describe("per-turn model and thinking snapshots", () => {
+  it("captures the model and thinking level at turn start and does not overwrite them when switched later", async () => {
+    const ledger = createTurnUsageLedger(dir);
+    let ended: TurnEnded | null = null;
+    let started: TurnStarted | null = null;
+    const handlers = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
+    const server = {
+      on(name: string, handler: TurnEnded & TurnStarted) {
+        if (name === "agent.turn_ended") ended = handler;
+        if (name === "agent.turn_started") started = handler;
+        return () => {};
+      },
+      handle(contract: { name: string }, handler: (input: unknown, context: unknown) => Promise<unknown>) { handlers.set(contract.name, handler); },
+    } as unknown as PluginServerContext;
+    let clock = 1000;
+    registerTurnUsageServer(server, ledger, () => clock, {}, { read: async () => [] });
+    const state = { model: "claude-opus-5-5", thinkingOptionId: "high", effectiveThinkingOptionId: "high", lastUsage: { outputTokens: 10 } };
+    const paseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: { provider: "claude", status: "idle", ...state } }),
+          timeline: { refetch: async () => ({ entries: [], error: null }) },
+        }),
+      },
+    };
+
+    started!({ agent: { id: "agent-a" }, turnId: "t1" }, { paseo });
+    // Let start snapshot settle before the user switches the composer mid-turn.
+    await Promise.resolve();
+    await Promise.resolve();
+    state.model = "claude-fable-5-2";
+    state.thinkingOptionId = "medium";
+    state.effectiveThinkingOptionId = "medium";
+    clock = 4000;
+    await ended!({ agent: { id: "agent-a", provider: "claude" }, turnId: "t1", outcome: { kind: "completed" }, timeline: [] }, { paseo });
+
+    const read = await handlers.get("turns.usage")!({ agentId: "agent-a" }, { paseo }) as { turns: unknown[] };
+    expect(read.turns).toEqual([{
+      turnId: "t1",
+      startedAt: 1000,
+      endedAt: 4000,
+      usage: { outputTokens: 10 },
+      model: "claude-opus-5-5",
+      thinkingOptionId: "high",
+    }]);
   });
 });

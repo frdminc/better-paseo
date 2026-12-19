@@ -1,7 +1,7 @@
 import { shortenHome } from "../paths/format-path";
 import { Platform } from "react-native";
 import { fileSize } from "../file-stat";
-import type { ExtendedThemeTokens } from "./theme-tokens";
+import { DARK_FAVICON_PLATE, type ExtendedThemeTokens } from "./theme-tokens";
 import { FLOAT, floatShadow, PREVIEW_HEADER, PREVIEW_ICON_STROKE, previewHeaderLook } from "../ui/tokens/float";
 import { previewPanelCss, previewPanelVars } from "../ui/preview-panel-dom";
 import { timelineActionRadius } from "../ui/timeline-actions";
@@ -20,7 +20,8 @@ import { publicHost } from "../../shared/public-host";
 import { parseWebLink } from "../tools/web-link";
 import { edgeShadow, edgeTone } from "../ui/edge";
 import {
-  cardTitle, fileLinkCardText, forgetPaneTitles, LINK_CARD, linkCardText, onCardTitle, placeLinkCard, titleKey, type TitleLookup,
+  cardTitle, fileLinkCardText, forgetPaneTitles, LINK_CARD, LINK_HREF_ATTRIBUTE, LINK_PANE_ATTRIBUTE,
+  linkFragmentIndex, linkCardText, onCardTitle, placeLinkCard, titleKey, type TitleLookup,
 } from "./link-card-model";
 
 /**
@@ -36,24 +37,20 @@ import {
  */
 
 export interface LinkCardConfig {
+  openBrowserBeside?: (url: string) => void;
   tokens: ExtendedThemeTokens;
   /** The pane's daemon title reader, or null when titles are turned off. */
   lookup: TitleLookup | null;
   zh: boolean;
   /** Whether the card may show a favicon Google supplied. */
   googleAllowed: boolean;
-  openFolder(directory: string): Promise<void>;
+  opener?: { icon: readonly string[]; tip: string; open(path: string, cwd: string): void };
+  openFolder(path: string, directory: string): Promise<void>;
   fileBytes(path: string, cwd: string): Promise<number | null>;
 }
 
 /** How often an open card checks that its link is still there and unchanged. */
 const LINK_WATCH_MS = 400;
-
-/** The data attribute a web link names its pane in (`paneIdFor`). */
-export const LINK_PANE_ATTRIBUTE = "data-bclinkpane";
-
-/** The data attribute carrying a web address or a tagged file path. */
-export const LINK_HREF_ATTRIBUTE = "data-bclinkhref";
 
 const CSS = `
 :host { all: initial; }
@@ -64,7 +61,8 @@ const CSS = `
 /* The hover preview's header and toolbar buttons (ui/preview-panel-dom.ts). */
 ${previewPanelCss({ head: ".head", button: ".btn" })}
 /* As far from the site as a preview's title glyph from its name, in a button's box. */
-.icon { flex: none; width: 16px; height: 16px; margin-right: ${(FLOAT.item - 16) / 2}px; border-radius: 4px; object-fit: contain; }
+.icon { flex: none; width: 16px; height: 16px; margin-right: ${(FLOAT.item - 16) / 2}px; border-radius: 50%; object-fit: contain;
+  background-color: var(--favicon-plate); box-shadow: 0 0 0 1px var(--favicon-plate); }
 .globe { flex: none; width: 16px; height: 16px; margin-right: ${(FLOAT.item - 16) / 2}px; color: var(--muted); }
 .host { flex: 1; min-width: 0; font-size: 12px; line-height: 16px; font-weight: 500; color: var(--muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -74,7 +72,7 @@ ${previewPanelCss({ head: ".head", button: ".btn" })}
 .btn:hover, .btn:focus-visible { background-color: color-mix(in srgb, var(--fg) 9%, transparent); color: var(--fg); }
 .btn:active { background-color: color-mix(in srgb, var(--fg) 14%, transparent); color: var(--fg); }
 .btn:focus { outline: none; }
-.btn:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
+.btn:focus-visible { outline: 1px solid var(--muted); outline-offset: 2px; }
 .btn svg { flex: none; }
 .btn::after { content: attr(data-tip); position: absolute; bottom: calc(100% + 4px); right: 0; z-index: 1;
   padding: 4px 6px; border: 0; border-radius: 4px; background: var(--bg); color: var(--fg);
@@ -91,7 +89,7 @@ ${previewPanelCss({ head: ".head", button: ".btn" })}
 .go:hover { background-image: linear-gradient(to right, currentColor 0px, currentColor 3px, transparent 3px, transparent 5px);
   background-size: 5px 0.5px; background-repeat: repeat-x; background-position: 0 100%; }
 .go:focus { outline: none; }
-.go:focus-visible { box-shadow: 0 0 0 2px var(--ring); }
+.go:focus-visible { outline: 1px solid var(--muted); outline-offset: 2px; }
 
 .message { display: flex; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; color: var(--muted); overflow-wrap: anywhere; }
 .message[data-tone="error"] { color: var(--danger); }
@@ -230,7 +228,8 @@ function contextFor(link: Element): LinkContext | null {
 interface Card {
   host: HTMLElement;
   card: HTMLElement;
-  show(link: HTMLElement, url: string): void;
+  show(link: HTMLElement, url: string, fragment: number): void;
+  moveToFragment(index: number): void;
   hide(): void;
   shownFor(): HTMLElement | null;
   /** The address the open card shows, or null when closed. */
@@ -252,8 +251,8 @@ function themeVars(tokens: ExtendedThemeTokens): Array<[string, string]> {
     ["--bg", tokens.surface0], ["--fg", tokens.foreground], ["--muted", tokens.foregroundMuted],
     ["--border", tokens.v2.border], ["--head-bg", previewHeaderLook(tokens).backgroundColor],
     ["--shadow", edgeShadow(edge, floatShadow(tokens))], ["--hover", tokens.row.hover], ["--skeleton", tokens.surface2],
+    ["--favicon-plate", tokens.isDark ? DARK_FAVICON_PLATE : "transparent"],
     ["--link", tokens.link], ["--font", tokens.fontUi ?? "system-ui, sans-serif"], ["--mono", tokens.fontMono],
-    ["--ring", tokens.accent],
     ["--tip-shadow", edgeShadow(edge, CARD_SHADOW[tokens.isDark ? "dark" : "light"].rest)], ["--danger", tokens.danger], ["--done", tokens.success],
   ];
 }
@@ -301,6 +300,7 @@ function createCard(): Card {
     }
   });
 
+  let anchorFragment = 0;
   let anchor: HTMLElement | null = null;
   let url = "";
   /** Read again from the link on every draw, so a settings change reaches an open card. */
@@ -354,13 +354,13 @@ function createCard(): Card {
     return false;
   };
 
-  const button = (english: string, paths: readonly string[], onPress: () => void) => {
+  const button = (english: string, icon: readonly string[], onPress: () => void) => {
     const element = document.createElement("button");
     element.type = "button";
     element.className = "btn";
     element.setAttribute("aria-label", english);
     element.dataset.tip = label(english);
-    element.appendChild(svg([...paths], ""));
+    element.appendChild(svg([...icon], ""));
     element.addEventListener("click", onPress);
     return element;
   };
@@ -370,21 +370,23 @@ function createCard(): Card {
    * ends a text selection inside the card (copying the title) does not.
    */
   const opens = (element: HTMLElement, target: string) => {
+    const activate = () => {
+      if (!stillShowing(target)) return;
+      const openBrowserBeside = current?.config.openBrowserBeside;
+      hide();
+      openLink(target, openBrowserBeside);
+    };
     element.setAttribute("role", "link");
     element.tabIndex = 0;
     element.addEventListener("click", () => {
       const selected = (box.getRootNode() as ShadowRoot & { getSelection?(): Selection | null }).getSelection?.() ?? window.getSelection();
       if (selected && !selected.isCollapsed && selected.toString().trim()) return;
-      if (!stillShowing(target)) return;
-      hide();
-      openLink(target);
+      activate();
     });
     element.addEventListener("keydown", (event) => {
       if (event.key !== "Enter") return;
       event.preventDefault();
-      if (!stillShowing(target)) return;
-      hide();
-      openLink(target);
+      activate();
     });
   };
 
@@ -465,11 +467,18 @@ function createCard(): Card {
     const actions = document.createElement("div");
     actions.className = "actions";
     const folder = button("Open containing folder", ICON.folder, () => {
-      if (stillShowing(target)) void current?.config.openFolder(file.directory);
+      if (stillShowing(target)) void current?.config.openFolder(file.path, file.directory);
     });
     folder.dataset.slot = "open";
     const displayPath = shortenHome(file.path, anchor?.dataset.bcfilehome);
     actions.append(copyButton("Copy path", displayPath, target), folder);
+    if (config.opener) {
+      const open = button(config.opener.tip, config.opener.icon, () => {
+        if (stillShowing(target)) current?.config.opener?.open(file.path, file.directory);
+      });
+      open.dataset.slot = "app";
+      actions.append(open);
+    }
     const size = document.createElement("span");
     size.className = "file-size";
     size.hidden = true;
@@ -628,7 +637,8 @@ function createCard(): Card {
 
   const place = () => {
     if (!anchor) return;
-    const rect = anchor.getClientRects()[0] ?? anchor.getBoundingClientRect();
+    const rects = anchor.getClientRects();
+    const rect = rects[anchorFragment] ?? rects[0] ?? anchor.getBoundingClientRect();
     const spot = placeLinkCard(rect, { width: box.offsetWidth || LINK_CARD.width, height: box.offsetHeight },
       { width: window.innerWidth, height: window.innerHeight });
     host.style.setProperty("left", `${Math.round(spot.left)}px`, "important");
@@ -662,7 +672,13 @@ function createCard(): Card {
   document.body.appendChild(host);
   return {
     host, card: box,
-    show(link, next) {
+    moveToFragment(index) {
+      if (index === anchorFragment) return;
+      anchorFragment = index;
+      place();
+    },
+    show(link, next, fragment) {
+      anchorFragment = fragment;
       if (next !== url || link !== anchor) {
         endTranslation();
         // A copy still pending for the link shown before answers nobody now.
@@ -758,16 +774,24 @@ function install(): void {
     hideTimer = setTimeout(() => card?.hide(), LINK_CARD.hideDelay);
   };
 
-  const showSoon = (link: HTMLElement) => {
+  let wrappedLink: HTMLElement | null = null;
+  let fragment = 0;
+  const showSoon = (link: HTMLElement, pointer?: MouseEvent) => {
+    const rects = link.getClientRects();
+    wrappedLink = pointer && rects.length > 1 ? link : null;
+    fragment = linkFragmentIndex(rects, pointer);
     clearTimeout(hideTimer);
     // A link pending before (A, then B, then back to A) must not open now.
     clearTimeout(showTimer);
-    if (card?.shownFor() === link && card.shownUrl() === link.getAttribute(LINK_HREF_ATTRIBUTE)) return;
+    if (card?.shownFor() === link && card.shownUrl() === link.getAttribute(LINK_HREF_ATTRIBUTE)) {
+      card.moveToFragment(fragment);
+      return;
+    }
     showTimer = setTimeout(() => {
       const href = link.getAttribute(LINK_HREF_ATTRIBUTE);
       if (!href || !link.isConnected || !contextFor(link)) return;
       card ??= createCard();
-      card.show(link, href);
+      card.show(link, href, fragment);
     }, LINK_CARD.showDelay);
   };
   // Moving into the open card keeps it, and cancels a link passed on the way.
@@ -775,7 +799,13 @@ function install(): void {
   const onOver = (event: Event) => {
     if (inCard(event.target)) { enterCard(); return; }
     const link = linkFrom(event.target);
-    if (link) showSoon(link);
+    if (link) showSoon(link, event as MouseEvent);
+  };
+  // Crossing a line within the same inline element need not fire mouseover.
+  const onMove = (event: Event) => {
+    if (!wrappedLink || !wrappedLink.contains(event.target as Node)) return;
+    fragment = linkFragmentIndex(wrappedLink.getClientRects(), event as MouseEvent, fragment);
+    if (card?.shownFor() === wrappedLink) card.moveToFragment(fragment);
   };
   // The keyboard reaches the card too: focusing a link opens it, and Tab
   // moves on into its buttons; focus leaving both puts it away.
@@ -796,9 +826,10 @@ function install(): void {
     if (!from) return;
     const to = (event as MouseEvent).relatedTarget;
     if (to && (from.contains(to as Node) || inCard(to) || (card?.shownFor() && card.shownFor()!.contains(to as Node)))) return;
+    wrappedLink = null;
     hideSoon();
   };
-  const now = () => { clear(); card?.hide(); };
+  const now = () => { wrappedLink = null; clear(); card?.hide(); };
   const onScroll = (event: Event) => { if (!inCard(event.target)) now(); };
   const onKey = (event: Event) => {
     const key = event as KeyboardEvent;
@@ -810,7 +841,7 @@ function install(): void {
   };
   const onPress = (event: Event) => { if (!inCard(event.target)) now(); };
   const listeners: Array<[string, (event: Event) => void]> = [
-    ["mouseover", onOver], ["mouseout", onOut], ["scroll", onScroll], ["keydown", onKey], ["pointerdown", onPress],
+    ["mousemove", onMove], ["mouseover", onOver], ["mouseout", onOut], ["scroll", onScroll], ["keydown", onKey], ["pointerdown", onPress],
     ["focusin", onFocusIn], ["focusout", onFocusOut],
   ];
   for (const [type, listener] of listeners) document.addEventListener(type, listener, true);
@@ -838,7 +869,7 @@ function themeKey(config: LinkCardConfig): string {
 
 /** What the card shows differently under another config; another lookup function alone changes nothing on screen. */
 function visibleKey(config: LinkCardConfig): string {
-  return [themeKey(config), config.zh, Boolean(config.lookup), config.googleAllowed].join("|");
+  return [themeKey(config), config.zh, Boolean(config.lookup), config.googleAllowed, config.opener?.tip].join("|");
 }
 
 /**

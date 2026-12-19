@@ -23,10 +23,12 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
     useToast: () => ({ show: clipboard.show, error: clipboard.error }),
   };
 });
+const hostRpcState = vi.hoisted(() => ({ supported: true }));
 vi.mock("@getpaseo/plugin/client", () => ({
   useAgent: () => undefined,
   useWorkspace: () => undefined,
   useRpc: () => () => Promise.resolve(null),
+  useHostRpc: () => hostRpcState.supported ? () => Promise.resolve(null) : undefined,
   usePaseo: () => ({}),
   useSettings: () => ({ status: "loading" }),
 }));
@@ -65,7 +67,8 @@ vi.mock("../../client/image-file", async (importOriginal) => {
     ...actual,
     useImageFile: (path?: string, cwd?: string | null) => {
       if (!path) return null;
-      imageRead(path, cwd);
+      const pending = imageRead(path, cwd);
+      if (pending) return pending;
       const size = imageSizes.get(path) ?? { width: 40, height: 30 };
       return {
         dataUri: `data:image/png;base64,${path.endsWith("/a.png") ? "AAAA" : "BBBB"}`,
@@ -101,6 +104,7 @@ beforeEach(() => {
   imageSizes.clear();
   resetEnhancerPreferences();
   device.touchFirst = false;
+  hostRpcState.supported = true;
 });
 
 function render(element: React.ReactElement, options?: Parameters<typeof TestRenderer.create>[1]) {
@@ -245,6 +249,24 @@ describe("an image's viewer from the timeline", () => {
 });
 
 describe("a timeline reply gallery", () => {
+  it.each([
+    ["/home/alice/shots/a.png", "~/shots/a.png"],
+    ["/home/alice-other/shots/a.png", "/home/alice-other/shots/a.png"],
+  ])("formats the import prompt for %s using the daemon home", async (importPath, label) => {
+    const importImage = vi.fn().mockResolvedValue(undefined);
+    imageRead.mockReturnValueOnce({ ...file, dataUri: null, importPath, importImage });
+    const renderer = render(React.createElement(PathContext.Provider, {
+      value: { home: "/home/alice", roots: [], mode: "relative" },
+    }, React.createElement(LocalImage, { path: "../shots/a.png", context: { tokens } })));
+    try {
+      expect(renderer.root.findByProps({ selectable: true }).props.children).toBe(label);
+      await press(renderer.root.findByProps({ testID: "import-reply-image" }));
+      expect(importImage).toHaveBeenCalledOnce();
+    } finally {
+      act(() => renderer.unmount());
+    }
+  });
+
   it("reads the thumbnail and the next image from the task directory", async () => {
     const cwd = "/workspace/task";
     const first = "../shots/a.png";
@@ -311,6 +333,20 @@ describe("a timeline reply gallery", () => {
     openViewer(renderer);
     expect(viewerButtons(renderer)).not.toContain("Previous image");
     expect(viewerButtons(renderer)).not.toContain("Next image");
+    act(() => renderer.unmount());
+  });
+
+  it("draws a reply's image bare with the hover expand button, not as a titled card", () => {
+    const shot = "/tmp/shots/reply.png";
+    imageSizes.set(shot, { width: 400, height: 240 });
+    // Inside a reply the render context carries the reply gutter.
+    const context = { tokens, imagePaths: [shot], replyGutter: space.lg };
+    const renderer = render(React.createElement(LocalImage, { path: shot, context }));
+    const texts = renderer.root.findAll((node) => String(node.type) === "Text").flatMap((node) => node.props.children);
+    expect(texts).not.toContain("Image");
+    expect(renderer.root.findAll((node) => node.props.testID === "timeline-image-expand")).toHaveLength(0);
+    act(() => rowHovers[rowHovers.length - 1]!.enter());
+    expect(renderer.root.findAll((node) => node.props.testID === "timeline-image-expand")).not.toHaveLength(0);
     act(() => renderer.unmount());
   });
 
@@ -389,4 +425,29 @@ describe("a timeline reply gallery", () => {
     });
     act(() => tinyRenderer.unmount());
   });
+
+  it("loads remote host images when useHostRpc is available without offering local reveal, and falls back otherwise", () => {
+    const onRevealPath = vi.fn();
+    const foreignPath = "/Users/dev/shot.webp";
+    const remoteRenderer = render(React.createElement(PathContext.Provider, {
+      value: { roots: [], cwd: "/Users/dev/repo", mode: "relative", foreign: true, remoteHostId: "build-host" },
+    }, React.createElement(LocalImage, { path: foreignPath, context: { tokens, onRevealPath } })));
+    expect(imageRead).toHaveBeenCalledWith(foreignPath, "/Users/dev/repo");
+    const preview = remoteRenderer.root.findByType(ImagePreview);
+    expect(preview.props.file?.dataUri).toMatch(/^data:image\/png;base64,/);
+    expect(preview.props.onReveal).toBeUndefined();
+    act(() => remoteRenderer.unmount());
+
+    imageRead.mockClear();
+    hostRpcState.supported = false;
+    const legacyRenderer = render(React.createElement(PathContext.Provider, {
+      value: { roots: [], cwd: "/Users/dev/repo", mode: "relative", foreign: true, remoteHostId: "build-host" },
+    }, React.createElement(LocalImage, { path: foreignPath, context: { tokens, onRevealPath } })));
+    expect(imageRead).not.toHaveBeenCalled();
+    const fallbackPreview = legacyRenderer.root.findByType(ImagePreview);
+    expect(fallbackPreview.props.file?.dataUri).toBeNull();
+    expect(fallbackPreview.props.file?.error).toContain("another host");
+    act(() => legacyRenderer.unmount());
+  });
 });
+

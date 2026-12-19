@@ -205,7 +205,7 @@ describe("assistant footer", () => {
         expect(valueCell.findAllByType("View" as never)).toContain(slot);
         expect(StyleSheet.flatten(slot.props.style)).toMatchObject({ width: 14, height: 14, flexShrink: 0 });
         const style = StyleSheet.flatten(row.props.style);
-        expect(style.backgroundColor).toBe(index % 2 === 0 ? tokens.surface0 : tokens.v2.surface1);
+        expect(style.backgroundColor).toBe(index % 2 === 0 ? tokens.surface0 : tokens.row.stripe);
         expect(style.minHeight).toBe(32);
         expect(row.findAllByType("View" as never).some((node) => StyleSheet.flatten(node.props.style).width === 72)).toBe(true);
       }
@@ -503,7 +503,7 @@ describe("assistant footer", () => {
   it.each([
     { agentName: "cursor", label: "Cursor", mark: "provider:cursor" },
     { agentName: "grok", label: "Grok", mark: "lobe:grok" },
-    { agentName: "opencode", label: "OpenCode", mark: "lobe:opencode" },
+    { agentName: "opencode", label: "OpenCode", mark: "provider:opencode" },
   ])("shows the $label provider mark when serving a Grok model", ({ agentName, label, mark }) => {
     const uri = `data:image/png;base64,${agentName}`;
     seedMarkBitmaps({ [mark]: uri });

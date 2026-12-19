@@ -1,3 +1,4 @@
+import { pluginRoot } from "./focus-ring";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
@@ -110,14 +111,32 @@ type Gesture =
     }
   | { type: "pinch"; distance: number; midpoint: ViewportPoint };
 
-/** Points relative to the canvas. The picture ignores touches, so the canvas is always the target. */
 type Pair = [ViewportPoint, ViewportPoint];
+type Touch = Pick<GestureResponderEvent["nativeEvent"], "locationX" | "locationY" | "pageX" | "pageY">;
 
-function touchPoints(event: GestureResponderEvent): [ViewportPoint] | Pair {
-  const { touches, locationX, locationY } = event.nativeEvent;
+/**
+ * Points relative to the canvas. A touch's location is relative to the
+ * element under it. Native: the picture ignores touches, so that is always
+ * the canvas. Web: the picture takes the pointer, so the browser's menu sees
+ * an image to copy, and the point is measured from the page against the
+ * canvas's box (`canvasOrigin`) instead.
+ */
+function touchPoints(event: GestureResponderEvent, canvasOrigin: ViewportPoint | null): [ViewportPoint] | Pair {
+  const { touches } = event.nativeEvent;
+  const at = (touch: Touch): ViewportPoint => canvasOrigin
+    ? { x: touch.pageX - canvasOrigin.x, y: touch.pageY - canvasOrigin.y }
+    : { x: touch.locationX, y: touch.locationY };
   const [a, b] = touches ?? [];
-  if (a && b) return [{ x: a.locationX, y: a.locationY }, { x: b.locationX, y: b.locationY }];
-  return [{ x: locationX, y: locationY }];
+  if (a && b) return [at(a), at(b)];
+  return [at(event.nativeEvent)];
+}
+
+/** Web: the canvas's top-left corner in page coordinates, the frame `pageX` and `pageY` use. */
+function pageOrigin(node: HTMLElement | null): ViewportPoint | null {
+  if (!IS_WEB || typeof node?.getBoundingClientRect !== "function") return null;
+  const bounds = node.getBoundingClientRect();
+  const view = node.ownerDocument.defaultView;
+  return { x: bounds.left + (view?.scrollX ?? 0), y: bounds.top + (view?.scrollY ?? 0) };
 }
 
 function midpoint([a, b]: Pair): ViewportPoint {
@@ -136,6 +155,7 @@ function ViewerBody({ onClose, uri, width, height, label, tokens, path, onReveal
   const [viewport, setViewport] = useState<ViewportSize | null>(null);
   const [transform, setTransform] = useState<ViewportTransform>(FIT_TRANSFORM);
   const [dragging, setDragging] = useState(false);
+  const rootRef = useRef<View>(null);
   const canvasRef = useRef<View>(null);
   // How far a dismissing drag has carried the picture; the backdrop fades with it.
   const dismissOffset = useRef(new Animated.Value(0)).current;
@@ -247,12 +267,15 @@ function ViewerBody({ onClose, uri, width, height, label, tokens, path, onReveal
       Animated.spring(dismissOffset, { toValue: 0, useNativeDriver: !IS_WEB, bounciness: 0 }).start();
     };
 
+    const pointsOf = (event: GestureResponderEvent) =>
+      touchPoints(event, pageOrigin(canvasRef.current as unknown as HTMLElement | null));
+
     return PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: (event) => {
-        const points = touchPoints(event);
+        const points = pointsOf(event);
         if (points.length === 2) {
           gesture.current = { type: "pinch", distance: distance(points), midpoint: midpoint(points) };
           setDragging(true);
@@ -263,7 +286,7 @@ function ViewerBody({ onClose, uri, width, height, label, tokens, path, onReveal
       onPanResponderMove: (event) => {
         const { transform: current, fitted: content, viewport: room } = live.current;
         if (!content || !room) return;
-        const points = touchPoints(event);
+        const points = pointsOf(event);
         const active = gesture.current;
 
         if (points.length === 2) {
@@ -362,15 +385,58 @@ function ViewerBody({ onClose, uri, width, height, label, tokens, path, onReveal
     return () => node.removeEventListener("wheel", onWheel);
   }, [zoomAt]);
 
+  // Raise the viewer root into the browser's top-layer popover so Paseo's web
+  // shortcut source (`keyBelongsToDomPopover`) yields Escape instead of
+  // interrupting a running agent before the viewer closes.
+  useLayoutEffect(() => {
+    if (!IS_WEB) return;
+    const layer = rootRef.current as unknown as HTMLElement | null;
+    if (!layer || typeof layer.setAttribute !== "function") return;
+    layer.setAttribute("popover", "manual");
+    const style = layer.style;
+    style.position = "fixed";
+    style.inset = "0";
+    style.width = "100%";
+    style.height = "100%";
+    style.maxWidth = "none";
+    style.maxHeight = "none";
+    style.margin = "0";
+    style.padding = "0";
+    style.border = "0";
+    style.background = "transparent";
+    style.overflow = "hidden";
+    try {
+      layer.showPopover?.();
+    } catch {
+      // Already open, or a browser without Popover API: Modal still renders the layer.
+    }
+    return () => {
+      try {
+        layer.hidePopover?.();
+      } catch {
+        // Already closed or unmounted.
+      }
+    };
+  }, []);
+
   const previous = navigation?.previous;
   const next = navigation?.next;
   const hasNavigation = navigation !== undefined;
   useEffect(() => {
-    if (!IS_WEB || !hasNavigation) return;
-    const node = canvasRef.current as unknown as HTMLElement | null;
+    if (!IS_WEB) return;
+    const node = (rootRef.current ?? canvasRef.current) as unknown as HTMLElement | null;
     const doc = node?.ownerDocument;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.key === "Escape") {
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        live.current.onClose();
+        return;
+      }
+      if (!hasNavigation || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
       event.preventDefault();
       event.stopPropagation();
@@ -380,7 +446,6 @@ function ViewerBody({ onClose, uri, width, height, label, tokens, path, onReveal
     doc?.addEventListener("keydown", onKeyDown, true);
     return () => doc?.removeEventListener("keydown", onKeyDown, true);
   }, [hasNavigation, previous, next]);
-
   const onLayout = useCallback((event: LayoutChangeEvent) => {
     const { width: w, height: h } = event.nativeEvent.layout;
     if (w > 0 && h > 0) setViewport({ width: w, height: h });
@@ -411,7 +476,7 @@ function ViewerBody({ onClose, uri, width, height, label, tokens, path, onReveal
   });
 
   return (
-    <View style={styles.root}>
+    <View {...pluginRoot} ref={rootRef} testID="image-viewer-layer" style={styles.root}>
       <Animated.View pointerEvents="none" style={[styles.backdrop, { opacity: backdropOpacity }]} />
       <SafeInset style={styles.safe}>
         <View style={styles.stage}>
@@ -424,7 +489,7 @@ function ViewerBody({ onClose, uri, width, height, label, tokens, path, onReveal
             {...responder.panHandlers}
           >
             {uri && fitted ? (
-              <Animated.View pointerEvents="none" style={{ transform: [{ translateY: dismissOffset }] }}>
+              <Animated.View pointerEvents={IS_WEB ? "auto" : "none"} style={{ transform: [{ translateY: dismissOffset }] }}>
                 <View
                   style={{
                     width: fitted.width,

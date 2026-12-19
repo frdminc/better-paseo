@@ -8,8 +8,8 @@ import { onHookEvent } from "./hooks";
 import { canAutoReadTimeline } from "../shared/auto-read-timeline";
 import { turnError, type TurnItem } from "./turn-error";
 import { ensureTurnRef, isTurnRefExempt, lastPrimaryReplyText, resolveTurnRefsDir, type TurnRefAgent } from "./turn-refs";
-import { lastTurnsRpc, recordedTurnSchema, turnUsageRpc, turnUsageSchema, type LastTurn, type RecordedTurn } from "../shared/turn-usage-rpc";
-
+import { lastTurnsRpc, recordedTurnSchema, turnUsageRpc, turnUsageSchema, type LastTurn, type RecordedTurn, type SessionTurnModel } from "../shared/turn-usage-rpc";
+import { createSessionModelReader, type SessionModelReader } from "./session-turn-models";
 /** A file-name safe agent ID; anything else is neither read nor written. */
 const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 /** The turns kept per agent; the oldest go first. */
@@ -91,6 +91,32 @@ export async function readTurnItems(timeline: PaseoAgentTimelineHandle, turnId: 
 /** Turn starts kept in memory until their end; more than this means ends were missed. */
 const STARTS_KEPT = 1_000;
 
+interface TurnStartSnapshot {
+  at: number;
+  model?: string;
+  thinkingOptionId?: string | null;
+  ready?: Promise<void>;
+}
+
+function readModelConfig(snapshot: {
+  model?: string | null;
+  thinkingOptionId?: string | null;
+  effectiveThinkingOptionId?: string | null;
+} | null | undefined): { model?: string; thinkingOptionId?: string | null } {
+  if (!snapshot) return {};
+  const model = typeof snapshot.model === "string" && snapshot.model.trim() ? snapshot.model.trim() : undefined;
+  const rawThinking = snapshot.effectiveThinkingOptionId !== undefined
+    ? snapshot.effectiveThinkingOptionId
+    : snapshot.thinkingOptionId;
+  const thinkingOptionId = rawThinking === undefined
+    ? undefined
+    : (typeof rawThinking === "string" && rawThinking.trim() ? rawThinking.trim() : null);
+  return {
+    ...(model !== undefined ? { model } : {}),
+    ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}),
+  };
+}
+
 /** The turn-reference preferences; null when they cannot be read. */
 export interface TurnRefSettings {
   turnReferences: boolean;
@@ -103,26 +129,39 @@ export interface TurnUsageServerOptions {
 }
 
 /**
- * Records each turn's start and end as the daemon announces them, the usage of
- * each completed turn, and answers `turns.usage`. The daemon updates the
- * agent's `lastUsage` before it announces the end, so the refreshed agent
- * carries this turn's figure.
+ * Records each turn's start and end as the daemon announces them, the usage and
+ * active model/thinking level of each turn, and answers `turns.usage`.
  */
 export function registerTurnUsageServer(
   server: PluginServerContext,
   ledger = createTurnUsageLedger(turnUsageDir()),
   now = () => Date.now(),
   { readSettings, ensureRef = ensureTurnRef }: TurnUsageServerOptions = {},
+  sessionModels: SessionModelReader = createSessionModelReader(),
 ): void {
-  const starts = new Map<string, number>();
+  const starts = new Map<string, TurnStartSnapshot>();
   /** Each agent's turn ends still being recorded, so `turns.usage` and `turns.last` answer with them. */
   const ending = new Map<string, Set<Promise<void>>>();
   const key = (agentId: string, turnId: string) => `${agentId}\n${turnId}`;
   const pending = (agentId: string) => Promise.allSettled([...(ending.get(agentId) ?? [])]);
 
-  onHookEvent(server, "agent.turn.before", ({ agent, turnId }) => {
+  onHookEvent(server, "agent.turn.before", ({ agent, turnId }, context) => {
     if (!turnId) return;
-    starts.set(key(agent.id, turnId), now());
+    const entry: TurnStartSnapshot = { at: now() };
+    const paseo = context?.paseo;
+    if (paseo) {
+      entry.ready = (async () => {
+        try {
+          const refreshed = await paseo.agents.ref(agent.id).refresh();
+          const config = readModelConfig(refreshed?.agent);
+          if (config.model !== undefined) entry.model = config.model;
+          if (config.thinkingOptionId !== undefined) entry.thinkingOptionId = config.thinkingOptionId;
+        } catch {
+          // A failed start snapshot falls back to the end snapshot.
+        }
+      })();
+    }
+    starts.set(key(agent.id, turnId), entry);
     if (starts.size > STARTS_KEPT) starts.delete(starts.keys().next().value!);
   });
 
@@ -133,9 +172,11 @@ export function registerTurnUsageServer(
     const paseo = context?.paseo;
     if (!turnId) return;
     const endedAt = now();
-    const startedAt = starts.get(key(agent.id, turnId));
+    const startEntry = starts.get(key(agent.id, turnId));
     starts.delete(key(agent.id, turnId));
     const done = (async () => {
+      if (startEntry?.ready) await startEntry.ready;
+      const startedAt = startEntry?.at;
       let items: readonly TurnItem[] = timeline ?? [];
       let refSettings: TurnRefSettings | null = null;
       if (readSettings && outcome.kind === "completed") {
@@ -151,19 +192,23 @@ export function registerTurnUsageServer(
         }
       }
       const error = turnError(agent.provider, outcome, items);
-      const timing = {
-        turnId,
-        ...(startedAt !== undefined && startedAt <= endedAt ? { startedAt } : {}),
-        endedAt,
-        ...(error !== undefined ? { error } : {}),
-      };
       let usage: RecordedTurn["usage"];
       let snapshotAgent: { lastUsage?: unknown; labels?: Readonly<Record<string, string>>; background?: boolean; parentAgentId?: string | null; title?: string | null } | undefined;
-      if (outcome.kind === "completed") {
+      let model = startEntry?.model;
+      let thinkingOptionId = startEntry?.thinkingOptionId;
+      if (outcome.kind === "completed" || model === undefined) {
         try {
-          snapshotAgent = (await paseo?.agents.ref(agent.id).refresh())?.agent;
-          const parsed = turnUsageSchema.safeParse(snapshotAgent?.lastUsage);
-          if (parsed.success && Object.keys(parsed.data).length) usage = parsed.data;
+          const refreshed = await paseo?.agents.ref(agent.id).refresh();
+          snapshotAgent = refreshed?.agent;
+          if (outcome.kind === "completed") {
+            const parsed = turnUsageSchema.safeParse(refreshed?.agent.lastUsage);
+            if (parsed.success && Object.keys(parsed.data).length) usage = parsed.data;
+          }
+          const endConfig = readModelConfig(refreshed?.agent);
+          if (model === undefined && endConfig.model !== undefined) model = endConfig.model;
+          if (thinkingOptionId === undefined && endConfig.thinkingOptionId !== undefined) {
+            thinkingOptionId = endConfig.thinkingOptionId;
+          }
         } catch {
           // A missed reading costs one turn's figures, never its timing.
         }
@@ -195,8 +240,17 @@ export function registerTurnUsageServer(
           console.warn("[better-paseo] turn reference not assigned", failure instanceof Error ? failure.message : failure);
         }
       }
-      const entry = { ...timing, ...(usage ? { usage } : {}), ...(ref ? { ref } : {}) };
-      try { await ledger.record(agent.id, entry); }
+      const record: RecordedTurn = {
+        turnId,
+        ...(startedAt !== undefined && startedAt <= endedAt ? { startedAt } : {}),
+        endedAt,
+        ...(usage ? { usage } : {}),
+        ...(ref ? { ref } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}),
+        ...(error !== undefined ? { error } : {}),
+      };
+      try { await ledger.record(agent.id, record); }
       catch { /* A full disk costs the record, never the turn. */ }
     })();
     const inFlight = ending.get(agent.id) ?? new Set<Promise<void>>();
@@ -209,9 +263,20 @@ export function registerTurnUsageServer(
     return done;
   });
 
-  server.handle(turnUsageRpc, async ({ agentId, since }) => {
+  server.handle(turnUsageRpc, async ({ agentId, since }, { paseo }) => {
     await pending(agentId);
-    return { turns: (await ledger.read(agentId)).filter((turn) => since === undefined || turn.endedAt >= since) };
+    const turns = (await ledger.read(agentId)).filter((turn) => since === undefined || turn.endedAt >= since);
+    let recovered: SessionTurnModel[] | undefined;
+    try {
+      const refreshed = await paseo.agents.ref(agentId).refresh();
+      if (refreshed?.agent) {
+        const read = await sessionModels.read(refreshed.agent, since);
+        if (read.length) recovered = read;
+      }
+    } catch {
+      // Session file recovery is best-effort; ledger turns still return.
+    }
+    return recovered ? { turns, sessionModels: recovered } : { turns };
   });
 
   server.handle(lastTurnsRpc, async ({ agentIds }, { paseo }) => {

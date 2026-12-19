@@ -7,9 +7,10 @@ import type { Token, TokenizerThis, Tokens } from "../../../vendor/marked";
 import { space } from "../../theme-tokens";
 import { lexBlockTokens } from "../lex";
 import type { VariantMetrics } from "./styles";
-import { CODE_HEADER_HEIGHT, codeBlockFirstLineCenter } from "../../syntax-highlight";
+import { CODE_HEADER_HEIGHT, codeBlockFirstLineCenter, looksLikeUnifiedDiff } from "../../syntax-highlight";
 import { tableFirstLineCenter } from "./table";
-import { codeLanguage } from "./text";
+import { parseFeishuDecision } from "./feishu-decision";
+import { codeLanguage, isTextFence } from "./text";
 import { codexBlockTokenizer, type CodexToken } from "../codex";
 import { fileRowFirstLineCenter, FOLLOWUP_HEIGHT, THREAD_NOTE_HEIGHT, WRITING_HEADER_HEIGHT } from "./codex-metrics";
 
@@ -38,7 +39,9 @@ export function firstLineSource(text: string, codexDirectives = true): string {
     const token = codexBlockTokenizer.call({} as TokenizerThis, prefix);
     if (token) return prefix.slice(0, token.raw.length);
   }
-  return text.length > 1024 ? text.slice(0, 1024) : text;
+  // A decision owns translation only once its entire payload and closing fence are valid.
+  const prefix = text.slice(0, 1024);
+  return /^ {0,3}(?:`{3,}|~{3,})[ \t]*feishu-decision[ \t]*$/m.test(prefix) ? text.slice(0, 16_384) : prefix;
 }
 
 /**
@@ -56,18 +59,55 @@ export function firstLineCenter(text: string, layout: FirstLineLayout): number {
   return firstLinePosition(text, layout).center;
 }
 
+export function replyTranslationCard(token: Token): "card" | "writing" | null {
+  if (token.type === "insight") return "card";
+  if (token.type === "code") {
+    const code = token as Tokens.Code;
+    if (parseFeishuDecision(code)) return "card";
+    return isTextFence(codeLanguage(code.lang)) && !looksLikeUnifiedDiff(code.text.split("\n", 8)) ? "card" : null;
+  }
+  if (token.type !== "codex") return null;
+  const codex = token as unknown as CodexToken;
+  if (codex.kind === "writing") return "writing";
+  return codex.kind === "review" && (codex.attrs.body ?? codex.body) ? "card" : null;
+}
+
+/**
+ * Block surfaces (cards, code fences, tables, quotes, rules, Codex boxes) that
+ * bleed across the reply translate gutter once below the translate button.
+ */
+export function bleedsReplyGutter(token: Token): boolean {
+  if (replyTranslationCard(token) === "card") return true;
+  if (token.type === "code" || token.type === "table" || token.type === "blockquote" || token.type === "hr") return true;
+  if (token.type === "codex") {
+    const codex = token as unknown as CodexToken;
+    return codex.kind === "review" || codex.kind === "template" || codex.kind === "citation";
+  }
+  return false;
+}
+
+/** Blocks without a translation action of their own can anchor the reply's action. */
+export function anchorsReplyTranslation(token: Token): boolean {
+  return token.type !== "space" && token.type !== "def" && token.type !== "hr" &&
+    token.type !== "table" && replyTranslationCard(token) === null;
+}
+
 /** The first line's center and the top of the content after any opening rules. */
-export function firstLinePosition(text: string, layout: FirstLineLayout): { center: number; leadingRuleOffset: number } {
+export function firstLinePosition(text: string, layout: FirstLineLayout) {
   const tokens = lexBlockTokens(firstLineSource(text, layout.codexDirectives ?? true), layout.codexDirectives ?? true);
   let leadingRuleOffset = 0;
+  let openingCard: ReturnType<typeof replyTranslationCard> = null;
   for (const token of tokens) {
     if (token.type === "space" || token.type === "def") continue;
-    if (token.type !== "hr") break;
+    if (token.type !== "hr") {
+      openingCard = replyTranslationCard(token);
+      break;
+    }
     leadingRuleOffset += layout.ruleHeight + layout.metrics.blockGap;
   }
   const margin = leadingRuleOffset > 0 ? layout.openingRuleMargin ?? 0 : 0;
   const center = centerIn(tokens, layout, layout.metrics.blockGap, layout.first ?? true) ?? layout.metrics.bodyLineHeight / 2;
-  return { center: center + margin, leadingRuleOffset: leadingRuleOffset + margin };
+  return { center: center + margin, leadingRuleOffset: leadingRuleOffset + margin, openingCard };
 }
 
 function centerIn(tokens: readonly Token[], layout: FirstLineLayout, gap: number, first: boolean, inQuote = false): number | null {
@@ -99,8 +139,9 @@ function centerIn(tokens: readonly Token[], layout: FirstLineLayout, gap: number
       case "code": {
         const code = token as Tokens.Code;
         const lang = codeLanguage(code.lang);
-        // A closed Mermaid fence is the host's diagram, which has no text line.
-        if (lang.toLowerCase() === "mermaid") return offset + metrics.bodyLineHeight / 2;
+        // A closed Mermaid or math fence is rendered by the host, which has no code header.
+        if (lang.toLowerCase() === "mermaid" || lang.toLowerCase() === "math") return offset + metrics.bodyLineHeight / 2;
+        if (isTextFence(lang)) return offset + (metrics.codeCompact ? space.xs : space.sm) + CODE_HEADER_HEIGHT / 2;
         return offset + codeBlockFirstLineCenter(code.text, lang === "" ? "plaintext" : lang, metrics.codeCompact, layout.monoLineHeight);
       }
       case "table":

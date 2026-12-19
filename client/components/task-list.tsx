@@ -1,8 +1,8 @@
-import React, { useCallback, useContext, useEffect, useState, useMemo, useRef } from "react";
+import React, { useCallback, useContext, useEffect, useReducer, useState, useMemo, useRef } from "react";
 import { useTranslationSettingsState } from "../translation/settings-store";
 import { View, Text, Pressable, StyleSheet, Platform, type GestureResponderEvent } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { space } from "./theme-tokens";
+import { radiusV2, space, withAlpha } from "./theme-tokens";
 import { selectableSurface, unselectable } from "./selection";
 import { selectionSurface } from "./selection-actions";
 import type { ExtendedThemeTokens } from "./theme-tokens";
@@ -18,6 +18,7 @@ import { ProgressRing } from "../ui/progress-ring";
 import { FadeIn } from "../ui/fade-in";
 import { DISCLOSURE_HEADER, DisclosureHeader, RowIcon } from "../ui/disclosure-header";
 import { HoverPreview, HoverPreviewBody, HoverPreviewHeader, useHoverPreview, usePreviewWraps } from "../ui/hover-preview";
+import { blockMetrics } from "../ui/tokens/typography";
 import { TextZoomContext, zoomBlockMetrics } from "../ui/text-zoom";
 import { TimelineToolbarContext, ToolbarCopyButton, ToolbarButton, TooltipAlignContext, TooltipSideContext } from "../ui/toolbar-button";
 import { useHover } from "../ui/use-hover";
@@ -25,18 +26,18 @@ import { useInputCapabilities } from "../ui/use-input-capabilities";
 import { useTimelineActionVisibility } from "../ui/timeline-actions";
 import { bindPreviewPointer } from "../web";
 import { BlockPlacementContext } from "../details/contracts";
-import { useEnhancerPreferences } from "../preferences";
+import { useEnhancerPreferences, type TimelineLevel } from "../preferences";
+import type { SettingsLanguagePreference } from "../i18n/settings-strings";
 import { detailsApi } from "../details/details-store";
 import { RowMenu, type RowMenuAnchor } from "../details/row-menu";
 import { selectionColorProps } from "./text-selection";
 import { toolbarLabel } from "../i18n/toolbar-strings";
 import { TranslationGroup, translatedField, translationGroupState, type TranslationField, type TranslationFields } from "../translation/group";
-import { InlineTranslateButtonWithTokens, InlineTranslationNoticeWithTokens, type InlineTranslationState } from "../translation/inline";
+import { inlineTranslationLoading, InlineTranslateButtonWithTokens, InlineTranslationNoticeWithTokens, type InlineTranslationState } from "../translation/inline";
 import {
   SelectionTranslationContext,
   bindSelectionScopeElement,
   selectionScopeDataSet,
-  selectionViewLoading,
 } from "../translation/selection";
 import { SelectionTranslationScope } from "../translation/ui";
 import { surfaceProps } from "./view-props";
@@ -63,6 +64,8 @@ interface TaskListProps {
    * line wrap off each title stays on one line and the body scrolls sideways.
    */
   full?: boolean;
+  /** Omit the inner header when an outer row (`TaskActivityRow`) already owns it. */
+  hideHeader?: boolean;
   /** Conversation owning this checklist, enabling inline and selection translation. */
   translationAgentId?: string;
   /** Shared translated fields provided by an outer wrapper (such as `TaskListPreview`). */
@@ -77,7 +80,82 @@ const PROGRESS_STROKE = 2;
 /** The pending ring. */
 const RING = 10;
 
-const NO_EXPANDED: ReadonlySet<string> = new Set();
+/**
+ * Shared checklist header progress badge (`1/4` + progress ring, or `4/4 All done`
+ * + green check circle) used by both live `TaskList` and earlier `TaskActivityRow`.
+ */
+export function TaskProgressMeta({
+  completedCount,
+  totalCount,
+  tokens,
+  language,
+  prefix,
+  spacer = false,
+}: {
+  completedCount: number;
+  totalCount: number;
+  tokens: ExtendedThemeTokens;
+  language: SettingsLanguagePreference;
+  prefix?: string;
+  spacer?: boolean;
+}) {
+  const allDone = totalCount > 0 && completedCount === totalCount;
+  const allDoneLabel = toolbarLabel("All done", language);
+  const { block } = tokens.typography;
+  const countStyle = {
+    fontFamily: tokens.fontMono,
+    fontSize: block.meta.size,
+    lineHeight: block.meta.lineHeight,
+    fontVariant: ["tabular-nums"] as ("tabular-nums")[],
+    color: tokens.foregroundMuted,
+    ...unselectable,
+  };
+  return (
+    <>
+      {spacer ? <View style={{ flex: 1 }} /> : null}
+      {prefix ? (
+        <Text selectable={false} style={countStyle}>
+          {prefix}
+        </Text>
+      ) : null}
+      <Text selectable={false} style={countStyle}>
+        {`${completedCount}/${totalCount}`}
+      </Text>
+      {allDone ? (
+        <Text selectable={false} numberOfLines={1} style={[countStyle, { color: tokens.success, flexShrink: 1 }]}>
+          {allDoneLabel}
+        </Text>
+      ) : null}
+      {allDone ? (
+        <Icon name="CircleCheck" size={PROGRESS_SIZE} color={tokens.success} />
+      ) : (
+        <ProgressRing
+          value={completedCount}
+          max={totalCount}
+          size={PROGRESS_SIZE}
+          stroke={PROGRESS_STROKE}
+          color={tokens.accent}
+          trackColor={tokens.v2.surface2}
+        />
+      )}
+    </>
+  );
+}
+
+function initialDisclosure(level: TimelineLevel) {
+  return { level, listExpanded: level === "detailed", toggledTitles: new Set<string>() };
+}
+
+function disclosureReducer(
+  state: ReturnType<typeof initialDisclosure>,
+  action: { level: TimelineLevel } | { taskId: string } | "toggle",
+) {
+  if (action === "toggle") return { ...state, listExpanded: !state.listExpanded };
+  if ("level" in action) return initialDisclosure(action.level);
+  const toggledTitles = new Set(state.toggledTitles);
+  if (!toggledTitles.delete(action.taskId)) toggledTitles.add(action.taskId);
+  return { ...state, toggledTitles };
+}
 
 const NEXT_STATUS: Record<TaskStatus, TaskStatus> = {
   pending: "in_progress",
@@ -87,7 +165,7 @@ const NEXT_STATUS: Record<TaskStatus, TaskStatus> = {
 };
 
 /** Build per-task translation fields so each item stays aligned with its status row. */
-function taskListTranslationFields(data: TaskListData): TranslationField[] {
+export function taskListTranslationFields(data: TaskListData): TranslationField[] {
   const fields: TranslationField[] = [];
   const phase = data.phaseName && data.phaseName !== "Checklist Progress" ? data.phaseName : null;
   if (phase?.trim()) fields.push({ id: "phase", text: phase, kind: "tool_output" });
@@ -98,7 +176,7 @@ function taskListTranslationFields(data: TaskListData): TranslationField[] {
   return fields;
 }
 
-function taskListTranslated(data: TaskListData, states: TranslationFields | undefined): TaskListData {
+export function taskListTranslated(data: TaskListData, states: TranslationFields | undefined): TaskListData {
   if (!states) return data;
   const phase = data.phaseName && data.phaseName !== "Checklist Progress"
     ? translatedField(states, "phase", data.phaseName)
@@ -124,8 +202,8 @@ function taskListTranslated(data: TaskListData, states: TranslationFields | unde
  * count. The header keeps its "Tasks" label even when the reader
  * chose icon-only rows: a bare `6/6` reads as nothing.
  *
- * A title is one line until it is tapped, then wraps in full; another tap
- * folds it again. The whole list opens in the row preview's floating panel:
+ * Detailed timelines show the list with every title wrapped. Other levels
+ * start folded. A tap on a title toggles its wrapping. The whole list opens in the row preview's floating panel:
  * a long press on any row on iOS and Android, a pointer resting on the
  * header on web, and everywhere the header's window button. The button is
  * on phones too: a long press is found by chance, it is off with the
@@ -165,6 +243,7 @@ function TaskListContent({
   onToggleTask,
   panel: shared,
   full = false,
+  hideHeader = false,
   translationAgentId,
   translations,
   translationGroup,
@@ -185,21 +264,24 @@ function TaskListContent({
     },
     [scope, web],
   );
-  const { blockDetails, language } = useEnhancerPreferences();
-  const detailsEnabled = blockDetails && placement !== null && !full;
-  const [listExpanded, setListExpanded] = useState(true);
+  const { blockDetails, language, timelineLevel } = useEnhancerPreferences();
+  const detailsEnabled = blockDetails && placement !== null && !full && !hideHeader;
+  const detailed = timelineLevel === "detailed";
+  const [{ level, listExpanded, toggledTitles }, dispatch] = useReducer(disclosureReducer, timelineLevel, initialDisclosure);
+  if (level !== timelineLevel) dispatch({ level: timelineLevel });
+  const toggleList = () => dispatch("toggle");
   const [overrides, setOverrides] = useState<TaskOverrides>(NO_OVERRIDES);
   const tasks = useMemo(() => applyTaskOverrides(data.tasks, overrides), [data.tasks, overrides]);
   const [expandedBlockedId, setExpandedBlockedId] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState(NO_EXPANDED);
+  const [pressedTaskId, setPressedTaskId] = useState<string | null>(null);
   const unwrapped = full && !usePreviewWraps();
-  const own = useTaskListPanel(!shared && !full && !detailsEnabled);
+  const own = useTaskListPanel(!shared && !full && !hideHeader && !detailsEnabled);
   const panel = shared ?? own;
   const translationSettings = useTranslationSettingsState();
   const rowTranslation = translationSettings.status === "ready" && !translationSettings.values.enabled ? undefined : translationGroup;
   const input = useInputCapabilities(compact);
   const { hovered, hoverProps } = useHover();
-  const { visible: showActions, focusProps } = useTimelineActionVisibility(hovered || input.touch || Boolean(rowTranslation?.active));
+  const { visible: showActions, focusProps } = useTimelineActionVisibility(hovered || input.touch || inlineTranslationLoading(rowTranslation));
   const rowHover = { onPointerEnter: hoverProps.onHoverIn, onPointerLeave: hoverProps.onHoverOut };
   const [menuAnchor, setMenuAnchor] = useState<RowMenuAnchor | null>(null);
   const headerRef = useRef<View | null>(null);
@@ -230,7 +312,11 @@ function TaskListContent({
   const allDone = totalCount > 0 && completedCount === totalCount;
   // In the details panel the list follows its text size (pinch, toolbar, badge).
   const zoom = useContext(TextZoomContext);
-  const block = useMemo(() => zoomBlockMetrics(tokens.typography.block, zoom), [tokens.typography.block, zoom]);
+  const block = useMemo(() => {
+    const { block } = tokens.typography;
+    const reading = full && !web && zoom !== 0 && block.size < 15;
+    return zoomBlockMetrics(reading ? blockMetrics(15) : block, zoom);
+  }, [tokens.typography, full, web, zoom]);
   const rowHeight = compact ? block.rowHeight.compact : block.rowHeight.desktop;
 
   const styles = useMemo(
@@ -248,6 +334,10 @@ function TaskListContent({
         },
         rowClosed: {
           height: rowHeight,
+        },
+        rowPressed: {
+          backgroundColor: tokens.isDark ? withAlpha(tokens.foreground, 0.22) : tokens.row.hover,
+          borderRadius: radiusV2.block,
         },
         // A wrapped title grows the row; its first line sits where a closed
         // row's one line does, and the icon and meta stay on that line.
@@ -386,18 +476,14 @@ function TaskListContent({
 
   const toggleExpanded = (taskId: string) => {
     if (selectingText()) return;
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (!next.delete(taskId)) next.add(taskId);
-      return next;
-    });
+    dispatch({ taskId });
   };
 
   // A live checklist always arrives as "Checklist Progress"; only a named
   // phase says something the header does not.
   const rawPhase = data.phaseName && data.phaseName !== "Checklist Progress" ? data.phaseName : null;
   const phase = rawPhase && translations ? translatedField(translations, "phase", rawPhase) : rawPhase;
-  const loading = Boolean(translationGroup?.active && selectionViewLoading(translationGroup.view));
+  const loading = inlineTranslationLoading(translationGroup);
   const copyData = useMemo(() => taskListTranslated(data, translations), [data, translations]);
   const allDoneLabel = toolbarLabel("All done", language);
   const progress = (
@@ -429,6 +515,9 @@ function TaskListContent({
   const popAction = panel.pop
     ? <ToolbarButton icon="PictureInPicture2" label="Open tasks in a window" onPress={panel.pop} tokens={tokens} />
     : null;
+  const translateAction = rowTranslation && !listExpanded && !rowTranslation.active
+    ? { ...rowTranslation, toggle: () => { toggleList(); rowTranslation.toggle(); } }
+    : rowTranslation;
   const header = (
     <>
       <View style={styles.slot}>
@@ -451,12 +540,12 @@ function TaskListContent({
       {progress}
       {mark}
       <TooltipSideContext.Provider value="auto"><TooltipAlignContext.Provider value="end"><TimelineToolbarContext.Provider value>
-        {rowTranslation ? (
+        {translateAction ? (
           <View {...focusProps} pointerEvents={showActions ? "auto" : "none"}
             onPointerEnter={() => panel.hold(true)}
             onPointerLeave={() => { panel.hold(false); panel.enter(); }}
             style={{ flexDirection: "row", alignItems: "center", gap: space.xs, opacity: showActions ? 1 : 0 }}>
-            <InlineTranslateButtonWithTokens state={rowTranslation} tokens={tokens} timeline testID="task-list-translate" />
+            <InlineTranslateButtonWithTokens state={translateAction} tokens={tokens} timeline testID="task-list-translate" />
             {popAction}
           </View>
         ) : popAction}
@@ -480,16 +569,14 @@ function TaskListContent({
       {detailsEnabled ? (
         <BlockPlacementContext.Provider value={{ ...placement!, kind: "todo" }}>
           <View ref={setHeader}>
-            <DisclosureHeader expanded={listExpanded} onToggle={() => setListExpanded((value) => !value)}
+            <DisclosureHeader expanded={listExpanded} onToggle={toggleList}
             tokens={tokens} compact={compact} verb="Tasks" keepVerb
             accessibilityLabel={`Tasks ${completedCount}/${totalCount}${allDone ? `, ${allDoneLabel}` : ""}`}
             icon={<RowIcon name="ListChecks" />} detailsTitle="Tasks" detailsSubtitle={[`${completedCount}/${totalCount}`]}
             metaLead={<><View style={styles.spacer} />{progress}{mark}</>}
-            actions={rowTranslation ? (
+            actions={translateAction ? (
               <InlineTranslateButtonWithTokens
-                state={!listExpanded && !rowTranslation.active
-                  ? { ...rowTranslation, toggle: () => { setListExpanded(true); rowTranslation.toggle(); } }
-                  : rowTranslation}
+                state={translateAction}
                 tokens={tokens}
                 timeline
                 size={24}
@@ -497,14 +584,20 @@ function TaskListContent({
               />
             ) : undefined}
             actionsOnTouch={Boolean(rowTranslation)}
-            actionsActive={menuAnchor !== null || Boolean(rowTranslation?.active)}
+            overlayActions
+            actionsActive={menuAnchor !== null || inlineTranslationLoading(rowTranslation)}
+            rowHighlighted={menuAnchor !== null}
             detailsIcon="ListChecks" previewKey={detailsKey}
             previewContent={() => <TaskListPreview data={data} tokens={tokens} compact={compact} translationAgentId={translationAgentId} />}
             copyItems={() => [{ id: "text", label: "Copy", icon: "Copy", text: taskListCopyText(copyData) }]} />
           </View>
         </BlockPlacementContext.Provider>
-      ) : full ? null : longPress ? (
-        <Pressable ref={setHeader} {...rowHover} accessible={false} onLongPress={longPress} style={[styles.row, styles.rowClosed]}>
+      ) : full || hideHeader ? null : placement || longPress ? (
+        <Pressable ref={setHeader} {...rowHover} accessible={!!placement}
+          accessibilityRole={placement ? "button" : undefined}
+          accessibilityState={placement ? { expanded: listExpanded } : undefined}
+          onPress={placement ? toggleList : undefined}
+          onLongPress={longPress} style={[styles.row, styles.rowClosed]}>
           {header}
         </Pressable>
       ) : (
@@ -514,12 +607,18 @@ function TaskListContent({
       )}
 
       {!full && translationGroup ? <InlineTranslationNoticeWithTokens state={translationGroup} tokens={tokens} /> : null}
-      {(!detailsEnabled || listExpanded ? tasks : []).map((task, index) => {
+      {(full || hideHeader || !placement || listExpanded ? tasks : []).map((task, index) => {
         const isDone = task.status === "completed";
         const isActive = task.status === "in_progress";
         const isBlocked = task.status === "blocked";
         const isBlockedOpen = expandedBlockedId === task.id;
-        const isOpen = full || expanded.has(task.id);
+        const isOpen = full || (detailed !== toggledTitles.has(task.id));
+        const pressFeedback = !web && !full ? {
+          onPressIn: () => setPressedTaskId(task.id),
+          onPressOut: () => setPressedTaskId((pressed) => pressed === task.id ? null : pressed),
+        } : undefined;
+        // Only the press draws a fill; an expanded title stays unfilled.
+        const rowHighlight = pressFeedback && pressedTaskId === task.id && styles.rowPressed;
         const mark = isActive ? (
           <View style={styles.activeRing}><RunningDot color={tokens.accent} accessibilityLabel="In progress" /></View>
         ) : isDone ? (
@@ -533,7 +632,7 @@ function TaskListContent({
         return (
           <View key={task.id}>
             {index < tasks.length - 1 ? <View pointerEvents="none" testID="task-connector" style={[styles.connector, styles.connectorBetween]} /> : null}
-            <View style={[styles.row, isOpen ? styles.rowOpen : styles.rowClosed]}>
+            <View style={[styles.row, isOpen ? styles.rowOpen : styles.rowClosed, rowHighlight]}>
               {full ? (
                 <View style={[styles.slot, styles.slotOpen]}>{mark}</View>
               ) : (
@@ -543,6 +642,7 @@ function TaskListContent({
                   onPress={() => toggleStatus(task)}
                   onLongPress={longPress}
                   delayLongPress={detailsEnabled ? 500 : undefined}
+                  {...pressFeedback}
                   style={[styles.slot, isOpen && styles.slotOpen]}
                 >
                   {mark}
@@ -562,6 +662,8 @@ function TaskListContent({
                       onPress: () => toggleExpanded(task.id),
                       onLongPress: longPress,
                       delayLongPress: detailsEnabled ? 500 : undefined,
+                      suppressHighlighting: !web,
+                      ...pressFeedback,
                     })}
                 style={[styles.title, unwrapped ? styles.titleUnwrapped : styles.titleFill, isDone && styles.titleDone, loading && { opacity: 0.55 }]}
               >
@@ -573,6 +675,8 @@ function TaskListContent({
                   accessibilityRole="button"
                   accessibilityState={{ expanded: isBlockedOpen }}
                   onPress={() => setExpandedBlockedId(isBlockedOpen ? null : task.id)}
+                  suppressHighlighting={Boolean(pressFeedback)}
+                  {...pressFeedback}
                   style={[styles.blocked, isOpen && styles.firstLine]}
                 >
                   Blocked
@@ -597,8 +701,8 @@ function TaskListContent({
       {detailsEnabled && menuAnchor ? <RowMenu anchor={menuAnchor} title="Tasks" hasBody
         copyItems={[{ id: "text", label: "Copy", icon: "Copy", text: taskListCopyText(copyData) }]}
         expanded={listExpanded} tokens={tokens} onOpen={(form) => detailsApi.open(placement!.agentId, detailsKey, { form })}
-        onToggle={() => setListExpanded((value) => !value)} onClose={closeMenu} /> : null}
-      {shared || full ? null : <TaskListPanel panel={own} data={data} tokens={tokens} compact={compact} translationAgentId={translationAgentId} />}
+        onToggle={toggleList} onClose={closeMenu} /> : null}
+      {shared || full || hideHeader ? null : <TaskListPanel panel={own} data={data} tokens={tokens} compact={compact} translationAgentId={translationAgentId} />}
     </View>
   );
 }
@@ -682,7 +786,7 @@ function TaskListPreviewContent({ data, tokens, compact = false, translationAgen
       <HoverPreviewHeader
         tokens={tokens}
         icon={<Icon name="ListChecks" size={14} color={tokens.foregroundMuted} />}
-        left={translationGroup ? (
+        translate={translationGroup ? (
           <InlineTranslateButtonWithTokens state={translationGroup} tokens={tokens} timeline testID="task-list-preview-translate" />
         ) : null}
         center={

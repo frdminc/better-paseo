@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { PaseoAgentTimelineEvent, PaseoAgentTimelineHandle } from "@getpaseo/client";
 import { completedTurnFooters, hostFooterUnderReply, type CompletedTurnFooter } from "../../client/state/turn-duration";
-import { createTurnFooterStore } from "../../client/state/turn-footers";
+import { createTurnFooterStore, type RecordedTurnData } from "../../client/state/turn-footers";
 import { updateEnhancerPreferences } from "../../client/preferences";
 import type { RecordedTurn } from "../../shared/turn-usage-rpc";
 import { timelineEntry as entry, timelinePage as page, type TimelineEntry, type TimelinePage } from "./helpers/turn-timeline";
@@ -11,7 +11,7 @@ const reply = (seq: number, text: string, turnId?: string, at = seq * 1000) => e
 const turns = () => [prompt(1, "one"), reply(2, "intermediate", "one"), reply(3, "first", "one"),
   prompt(4, "two"), reply(5, "second", "two")];
 
-function setup(initial = turns(), loadRecorded?: (since: number) => Promise<RecordedTurn[]>) {
+function setup(initial = turns(), loadRecorded?: (since: number) => Promise<RecordedTurn[] | RecordedTurnData>) {
   let entries = initial;
   let handler: Parameters<PaseoAgentTimelineHandle["subscribe"]>[0] | null = null;
   const release = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "s", release: async () => {} });
@@ -85,6 +85,15 @@ describe("completed turn footers", () => {
       const rows = [prompt(1), reply(2, "a"), call(3), call(4), prompt(5)];
       expect(hostFooterUnderReply(rows, 1)).toBe(false);
       expect(hostFooterUnderReply(rows, 1, (row) => row.item.type === "tool_call")).toBe(true);
+    });
+    it("identifies the repeated question only when it alone follows the reply", () => {
+      const question = { name: "request_user_input_async", callId: "q" };
+      const rows = [prompt(1, "t1"), call(2, question, "t1"), reply(3, "waiting", "t1")];
+      const footer = (...tail: TimelineEntry[]) => completedTurnFooters([...rows, ...tail, prompt(6, "t2")], false, null)[0]!;
+      expect(footer(call(4, question))).toMatchObject({ endsTurn: false, trailingQuestion: { callId: "q", at: 4000 } });
+      expect(footer(call(4, { ...question, callId: "other" })).trailingQuestion).toBeUndefined();
+      expect(footer(call(4, question), call(5)).trailingQuestion).toBeUndefined();
+      expect(footer(call(4), call(5, question)).trailingQuestion).toBeUndefined();
     });
     it("ignores the recorded marks that split the plugin's own turns", () => {
       // The recorded end splits the plugin's turn after the reply; the host's list keeps the call in that turn.
@@ -249,6 +258,40 @@ describe("shared turn footer timeline", () => {
     } finally { stop(); }
   });
 
+  it("resolves per-turn model and thinking level from recorded turns, session files, and host turnMetrics", async () => {
+    const firstReply = {
+      ...entry({ type: "assistant_message", text: "first", messageId: "msg_1" }, 2, 2000, "one"),
+    };
+    const secondReply = {
+      ...entry({ type: "assistant_message", text: "second", messageId: "msg_2" }, 4, 4000, "two"),
+    };
+    const thirdReply = {
+      ...entry({ type: "assistant_message", text: "third" }, 6, 6000, "three"),
+      turnMetrics: [{ label: "Model", value: "gemini-4-neon" }],
+    };
+    const rows = [
+      prompt(1, "one"), firstReply,
+      prompt(3, "two"), secondReply,
+      prompt(5, "three"), thirdReply,
+    ];
+    const loadRecorded = vi.fn(async (): Promise<RecordedTurnData> => ({
+      turns: [{ turnId: "one", endedAt: 2100, model: "claude-opus-5-5", thinkingOptionId: "high" }],
+      sessionModels: [
+        { messageId: "msg_2", at: 3900, model: "claude-fable-5-2", thinkingOptionId: "medium" },
+      ],
+    }));
+    const { store } = setup(rows, loadRecorded);
+    store.setRunning(false);
+    const stop = store.retain(2000, "first");
+    try {
+      await store.refresh();
+      expect(store.get(2000, "first")).toMatchObject({ model: "claude-opus-5-5", thinkingOptionId: "high" });
+      expect(store.get(4000, "second")).toMatchObject({ model: "claude-fable-5-2", thinkingOptionId: "medium" });
+      expect(store.get(6000, "third")?.model).toBe("gemini-4-neon");
+      expect(store.get(6000, "third")?.thinkingOptionId).toBeUndefined();
+    } finally { stop(); }
+  });
+
   it("reads final daemon usage when a new completion event omits usage", async () => {
     const { store, refetch, emit } = setup();
     const usage = { inputTokens: 100, cachedInputTokens: 20, outputTokens: 30 };
@@ -377,6 +420,8 @@ describe("shared turn footer timeline", () => {
     await store.refresh();
     expect(store.get(7000, "working")?.durationMs).toBe(1000);
     stops.forEach((stop) => stop());
+    // A row's release waits for the commit that unmounted it.
+    await Promise.resolve();
     expect(release).toHaveBeenCalledTimes(1);
     expect(store.get(3000, "first")).toBeNull();
   });
@@ -428,6 +473,89 @@ describe("shared turn footer timeline", () => {
     stopFirst(); stopSecond();
   });
 
+  it("pages back for a reply that comes back into view while a read awaits the turn records", async () => {
+    let gate: Promise<void> | null = null;
+    const loadRecorded = vi.fn(async () => { if (gate) await gate; return [] as RecordedTurn[]; });
+    const { store, refetch, emit } = setup(turns(), loadRecorded);
+    refetch.mockReset().mockImplementation(async (options) => options?.direction === "before"
+      ? page([prompt(1, "one"), reply(2, "intermediate", "one"), reply(3, "first", "one")])
+      : page([prompt(4, "two"), reply(5, "second", "two")], { hasOlder: true }));
+    store.setRunning(false);
+    const stopSecond = store.retain(5000, "second");
+    let stopFirst = store.retain(3000, "first");
+    await store.refresh();
+    expect(store.get(3000, "first")?.durationMs).toBe(2000);
+    // The older reply scrolls away; a turn event reads the tail alone, and the turn records are slow.
+    stopFirst();
+    let open!: () => void;
+    gate = new Promise((resolve) => { open = resolve; });
+    emit({ type: "turn_completed", provider: "codex", turnId: "two" } as PaseoAgentTimelineEvent["event"]);
+    await vi.waitFor(() => expect(loadRecorded).toHaveBeenCalledTimes(2));
+    // It scrolls back before that read lands.
+    stopFirst = store.retain(3000, "first");
+    gate = null;
+    open();
+    for (let turn = 0; turn < 10; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.get(3000, "first")?.durationMs).toBe(2000);
+    stopFirst(); stopSecond();
+  });
+
+  it("asks for the turn records again after the chat closed, for turns that ended unheard", async () => {
+    const records = [{ turnId: "one", endedAt: 2100, model: "one-model" }];
+    const loadRecorded = vi.fn(async (): Promise<RecordedTurnData> => ({ turns: [...records] }));
+    const { store, replace } = setup([prompt(1, "one"), reply(2, "first", "one")], loadRecorded);
+    store.setRunning(false);
+    let stop = store.retain(2000, "first");
+    await store.refresh();
+    expect(store.get(2000, "first")?.model).toBe("one-model");
+    // The chat closes; another client runs turn two to its end.
+    stop();
+    await Promise.resolve();
+    replace([prompt(1, "one"), reply(2, "first", "one"), prompt(3, "two"), reply(4, "second", "two")]);
+    records.push({ turnId: "two", endedAt: 4100, model: "two-model" });
+    stop = store.retain(4000, "second");
+    await vi.waitFor(() => expect(store.get(4000, "second")).not.toBeNull());
+    await vi.waitFor(() => expect(store.get(4000, "second")?.model).toBe("two-model"));
+    stop();
+  });
+
+  it("does not read again when a virtualised list swaps its only reply row for another in one commit", async () => {
+    const { store, refetch } = setup();
+    store.setRunning(false);
+    const unobserve = store.observe();
+    let stop = store.retain(3000, "first");
+    await store.refresh();
+    const reads = refetch.mock.calls.length;
+    for (const [at, text] of [[5000, "second"], [3000, "first"]] as const) {
+      stop();
+      stop = store.retain(at, text);
+      for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(refetch).toHaveBeenCalledTimes(reads);
+    stop();
+    unobserve();
+  });
+
+  it("keeps the published footers when a read fails after the last row let go", async () => {
+    const { store, refetch, emit } = setup();
+    store.setRunning(false);
+    const unobserve = store.observe();
+    const stop = store.retain(3000, "first");
+    await store.refresh();
+    expect(store.get(3000, "first")?.durationMs).toBe(2000);
+    let fail!: () => void;
+    refetch.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error("read failed")); }));
+    emit({ type: "turn_completed", provider: "codex", turnId: "two" } as PaseoAgentTimelineEvent["event"]);
+    await vi.waitFor(() => expect(fail).toBeTypeOf("function"));
+    // The row scrolls away; only an observer is left when the read fails.
+    stop();
+    await Promise.resolve();
+    fail();
+    for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.get(3000, "first")?.durationMs).toBe(2000);
+    unobserve();
+  });
+
   it("keeps agents isolated even when their reply text and timestamp match", async () => {
     const first = setup([prompt(1), reply(3, "same")]);
     const second = setup([prompt(2), reply(3, "same")]);
@@ -456,6 +584,25 @@ describe("shared turn footer timeline", () => {
     stop();
   });
 
+  it("drops a retired reply and ignores its pending read in the same epoch", async () => {
+    const { store, refetch, replace, emit } = setup();
+    const stop = store.retain(3000, "first");
+    await store.refresh();
+    expect(store.get(5000, "second")).not.toBeNull();
+    let finish!: (page: TimelinePage) => void;
+    refetch.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const pending = store.refresh();
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    replace(turns().slice(0, 3));
+    emit({ type: "rewind", epoch: "e", retireFromSeq: 4, seq: 6 } as unknown as PaseoAgentTimelineEvent["event"]);
+    expect(store.get(5000, "second")).toBeNull();
+    finish(page(turns()));
+    await pending;
+    expect(store.get(5000, "second")).toBeNull();
+    expect(store.get(3000, "first")?.durationMs).toBe(2000);
+    stop();
+  });
+
   it("invalidates removed history on replacement and releases its subscription", async () => {
     const { store, replace, emit, release } = setup();
     store.setRunning(false);
@@ -468,6 +615,7 @@ describe("shared turn footer timeline", () => {
     await store.refresh();
     expect(store.get(5000, "second")).toBeNull();
     stop();
+    await Promise.resolve();
     expect(release).toHaveBeenCalledOnce();
   });
 

@@ -36,7 +36,7 @@ const TRANSFORMERS = [
   "omp-enhanced-compaction",
   "omp-enhanced-reasoning",
   "omp-enhanced-todo",
-  "omp-enhanced-user-message",
+  "omp-upload-images",
   "omp-enhanced-assistant",
   "omp-enhanced-notification",
   "omp-enhanced-error",
@@ -84,7 +84,6 @@ const flush = async () => {
   for (let tick = 0; tick < 5; tick++) await Promise.resolve();
 };
 const reply = { item: { type: "assistant_message", text: "Hello" }, phase: "complete" };
-const prompt = { item: { type: "user_message", text: "Hi", messageId: "m1" }, phase: "complete" };
 
 async function load() {
   vi.resetModules();
@@ -103,6 +102,22 @@ describe("preferences read while the plugin loads", () => {
     host.settings = { status: "loading" };
   });
 
+  it("projects only text uploads, preserving anchors and leaving native attachments to Paseo", async () => {
+    const { contribute } = await load();
+    const plugin = fakeClient(() => new Promise(() => {}));
+    const cleanup = contribute(plugin.client as never);
+    const transform = plugin.active("omp-upload-images")[0]!.transform;
+    const text = "Uploaded file: photo.png\nPath: /home/alice/.paseo/uploads/upload_01234567-0123-4123-8123-0123456789ab/photo.png\nMIME: image/png\nSize: 10 bytes";
+    const data = { text, messageId: "m", clientMessageId: "c" };
+    const project = (changes = {}) => transform({ item: { type: "user_message", ...data, ...changes }, phase: "complete" });
+    expect(project()?.items).toEqual([{ type: "plugin", kind: "omp-user-message", version: 1, data }]);
+    expect(project({ text: "hello" })).toBeUndefined();
+    expect(project({ text: text.replace("image/png", "image/jpeg") })).toBeUndefined();
+    expect(project({ hasAttachments: true })).toBeUndefined();
+    expect(project({ images: ["data:image/png;base64,AA=="] })).toBeUndefined();
+    cleanup();
+  });
+
   it("hands closed browser prompts to the next transformer during streaming and history", async () => {
     const { contribute } = await load();
     const plugin = fakeClient(() => new Promise(() => {}));
@@ -118,14 +133,15 @@ describe("preferences read while the plugin loads", () => {
 
   it("reprojects interactive replies when handoff changes", async () => {
     const { contribute, preferences } = await load();
-    let answer!: (value: unknown) => void;
-    const plugin = fakeClient(() => new Promise((resolve) => { answer = resolve; }));
+    // Handoff is on by default; this record turns it off, then the test turns it back on.
+    const plugin = fakeClient(() => Promise.resolve({ status: "ready", revision: "r0", values: { liveUiReplies: false } }));
     const cleanup = contribute(plugin.client as never);
+    await flush();
     const ui = { item: { type: "assistant_message", text: "```ui\nCard()" }, phase: "streaming" };
     const other = { item: { type: "assistant_message", text: "```ui.json\n{}\n```" }, phase: "complete" };
     const first = plugin.active("omp-enhanced-assistant")[0]!;
     expect(first.transform(ui)).toBeDefined();
-    answer({ status: "ready", revision: "r1", values: { liveUiReplies: true } });
+    preferences.updateEnhancerPreferences({ liveUiReplies: true });
     await flush();
     const second = plugin.active("omp-enhanced-assistant")[0]!;
     expect(first.removed).toBe(true);
@@ -169,7 +185,7 @@ describe("preferences read while the plugin loads", () => {
     const [assistant] = plugin.active("omp-enhanced-assistant");
     expect(assistant!.transform(reply)).toBeDefined();
 
-    answer({ status: "ready", revision: "r3", values: { assistantMarkdown: false, accent: "rose" } });
+    answer({ status: "ready", revision: "r3", values: { assistantMarkdown: false, accent: "rose", enhancedUserBubble: true } });
     await flush();
 
     expect(preferences.getEnhancerPreferences()).toMatchObject({ assistantMarkdown: false, accent: "rose" });
@@ -178,9 +194,7 @@ describe("preferences read while the plugin loads", () => {
     const [again] = plugin.active("omp-enhanced-assistant");
     expect(again).not.toBe(assistant);
     expect(again!.transform(reply)).toBeUndefined();
-    // The prompt bubble stays opt-in: the record did not turn it on.
-    expect(preferences.DEFAULT_PREFERENCES.enhancedUserBubble).toBe(false);
-    expect(plugin.active("omp-enhanced-user-message")[0]!.transform(prompt)).toBeUndefined();
+    expect(plugin.active("omp-enhanced-user-message")).toEqual([]);
 
     cleanup();
     expect(plugin.registrations.every((entry) => entry.removed)).toBe(true);

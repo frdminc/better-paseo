@@ -275,6 +275,26 @@ describe("provider subagent watch", () => {
     expect(daemon.listProviderSubagents.mock.calls.flat()).toEqual(["parent", "removed", "parent"]);
   });
 
+  it("advances a healthy list batch after slow discovery even if one parent keeps failing", async () => {
+    let now = BASE;
+    const events = fakeEvents();
+    const agents = Array.from({ length: 18 }, (_, i) => ({ id: String(i), ...live }));
+    const daemon = fakeDaemon(agents, Object.fromEntries(agents.map(({ id }) => [id, []])));
+    const fetch = daemon.fetchAgents.getMockImplementation()!;
+    daemon.fetchAgents.mockImplementationOnce(async (input) => {
+      now += 10_000;
+      return fetch(input);
+    });
+    const list = daemon.listProviderSubagents.getMockImplementation()!;
+    daemon.listProviderSubagents.mockImplementation((id) => id === "0" ? Promise.reject(new Error("Parent unavailable")) : list(id));
+    const watch = createSubagentWatch(createSubagentRegistry(() => now), async () => daemon, () => now);
+    await watch.read(events.paseo);
+    expect(daemon.listProviderSubagents).toHaveBeenCalledTimes(16);
+    now += 4_000;
+    await watch.read(events.paseo);
+    expect(daemon.listProviderSubagents.mock.calls.flat()).toEqual([...agents.map(({ id }) => id), "0"]);
+  });
+
   it("advances healthy batches with no feed, reuses discovery and polls a completed scan after 30 seconds", async () => {
     let now = BASE;
     const paseo = { observeEvents: () => { throw new Error("not allowed"); } } as unknown as PaseoApi;
@@ -566,5 +586,68 @@ describe("provider subagent watch", () => {
     expect((await watch.read(events.paseo)).subagents).toEqual([]);
     // No API yet (a test harness, an older host): nothing starts.
     expect((await createSubagentWatch(undefined, async () => null).read(undefined)).subagents).toEqual([]);
+  });
+
+  it("releases the event feed on stop and ignores in-flight refreshes", async () => {
+    let now = BASE;
+    const released = vi.fn(async () => {});
+    let unsubscribed = 0;
+    const observers: Array<{ snapshot(value: unknown): void; update(message: unknown): void; error?(error: unknown): void }> = [];
+    const paseo = {
+      observeEvents: vi.fn(() => ({
+        subscriptionId: "events",
+        ready: Promise.resolve({}),
+        subscribe(observer: (typeof observers)[number]) {
+          observers.push(observer);
+          return () => { unsubscribed += 1; };
+        },
+        release: released,
+      })),
+    } as unknown as PaseoApi;
+    const daemon = fakeDaemon([{ id: "parent", ...live }], { parent: [descriptor("a")] });
+    const slow = heldList();
+    daemon.listProviderSubagents.mockImplementationOnce(() => slow.promise);
+    const watch = createSubagentWatch(createSubagentRegistry(() => now), async () => daemon, () => now);
+
+    const inFlight = watch.read(paseo);
+    await vi.waitFor(() => expect(daemon.listProviderSubagents).toHaveBeenCalledTimes(1));
+    watch.stop();
+    expect(unsubscribed).toBe(1);
+    expect(released).toHaveBeenCalledTimes(1);
+    expect(daemon.close).toHaveBeenCalledTimes(1);
+    slow.release();
+    await inFlight;
+    // Late feed events after stop are ignored and cached subagents are cleared on stop.
+    observers[0]?.update(upsert(descriptor("late", { updatedAt: iso(10) })));
+    expect(watch.registry.read().subagents).toEqual([]);
+
+    // Starting again opens a fresh feed and seeds cleanly.
+    const next = await watch.read(paseo);
+    expect(paseo.observeEvents).toHaveBeenCalledTimes(2);
+    expect(next.subagents?.map((s) => s.id)).toEqual(["a"]);
+  });
+
+  it("releases an event feed only once when stop arrives while subscription.ready is pending", async () => {
+    const now = Date.parse("2026-11-11T10:00:00.000Z");
+    const released = vi.fn(async () => {});
+    let unsubscribed = 0;
+    let resolveReady!: (value: unknown) => void;
+    const paseo = {
+      observeEvents: vi.fn(() => ({
+        subscriptionId: "events",
+        ready: new Promise((resolve) => { resolveReady = resolve; }),
+        subscribe() {
+          return () => { unsubscribed += 1; };
+        },
+        release: released,
+      })),
+    } as unknown as PaseoApi;
+    const watch = createSubagentWatch(createSubagentRegistry(() => now), async () => null, () => now);
+    const pending = watch.ensure(paseo);
+    watch.stop();
+    resolveReady({});
+    await pending;
+    expect(unsubscribed).toBe(1);
+    expect(released).toHaveBeenCalledTimes(1);
   });
 });

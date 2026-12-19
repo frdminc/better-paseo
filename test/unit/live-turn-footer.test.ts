@@ -15,6 +15,7 @@ const runtime = vi.hoisted(() => ({
   copyText: vi.fn(async (_text: string) => {}),
   translate: vi.fn(() => new Promise<never>(() => {})),
   family: vi.fn(async ({ provider }: { provider: string }) => ({ codex: ["my-codex", "gemini", "grok"].includes(provider) })),
+  turnUsage: vi.fn(async (_input: { agentId: string; since?: number }) => ({ turns: [] as unknown[], sessionModels: undefined as unknown })),
 }));
 
 vi.mock("react-native", () => import("./helpers/rn-mock"));
@@ -25,7 +26,10 @@ vi.mock("@getpaseo/plugin/client", () => ({
     () => selector(runtime.agent),
   ),
   usePaseo: () => runtime.api,
-  useRpc: (rpc: unknown) => rpc === translateTimelineItemRpc ? runtime.translate : rpc === providerFamilyRpc ? runtime.family : () => Promise.resolve(null),
+  useRpc: (rpc: unknown) => rpc === translateTimelineItemRpc ? runtime.translate
+    : rpc === providerFamilyRpc ? runtime.family
+    : rpc === turnUsageRpc ? runtime.turnUsage
+    : () => Promise.resolve(null),
   useWorkspace: (id: string, selector: (workspace: object) => unknown) =>
     runtime.hostFooter && id ? selector({ id, parentWorkspace: null }) : null,
   useSettings: () => ({ data: undefined, status: "loading" }),
@@ -45,7 +49,8 @@ vi.mock("../../client/components/selection-actions", () => ({ useSelectionAction
 vi.mock("../../client/components/tool-callouts", () => ({ ToolCallout: () => null }));
 vi.mock("../../client/components/markdown/markdown-view", async () => {
   const rn = await import("./helpers/rn-mock");
-  return { MarkdownView: ({ text, codexDirectives, tone }: { text: string; codexDirectives?: boolean; tone?: string }) => React.createElement(rn.Text, { testID: "reply-markdown", codexDirectives, tone }, text) };
+  return { MarkdownView: ({ text, codexDirectives, tone, streaming }: { text: string; codexDirectives?: boolean; tone?: string; streaming?: boolean }) =>
+    React.createElement(rn.Text, { testID: "reply-markdown", codexDirectives, tone, streaming }, text) };
 });
 
 import { LiveAssistantRenderer, LiveToolCallRenderer, type LiveAssistantPayload, type LiveToolCallPayload } from "../../client/live-renderers";
@@ -53,9 +58,11 @@ import { AssistantFooter } from "../../client/components/turn-footer";
 import { assistantRows } from "../../client/assistant-transform";
 import { translateTimelineItemRpc } from "../../shared/timeline-translation";
 import { providerFamilyRpc } from "../../shared/provider-family-rpc";
+import { turnUsageRpc } from "../../shared/turn-usage-rpc";
 import { DEFAULT_TIMELINE_TRANSLATION_SETTINGS, publishTranslationSettings, resetTranslationSettingsStoreForTests } from "../../client/translation/settings-store";
 import { formatFooterStamp, formatFullStamp } from "../../client/ui/time";
 import { resetTimelineTailsForTests } from "../../client/timeline-tail";
+import { resetEnhancerPreferences, updateEnhancerPreferences } from "../../client/preferences";
 import { resetHostTurnFooterForTests } from "../../client/state/host-turn-footer";
 import { StyleSheet } from "./helpers/rn-mock";
 import { registerTimelineEntry } from "../../client/timeline-order";
@@ -65,10 +72,16 @@ const theme = { colors: { surface0: "#fff", surface1: "#eee", surface2: "#ddd", 
   foreground: "#111", foregroundMuted: "#666", accent: "#00f", accentForeground: "#fff",
   statusSuccess: "#198754", statusWarning: "#a36a00", statusDanger: "#d92d20" } };
 const catalog: PaseoProviderModelsResult = { provider: "codex", fetchedAt: "now", requestId: "r",
-  models: [{ provider: "codex", id: "sol", label: "GPT-6.1-Sol", thinkingOptions: [{ id: "medium", label: "Medium" }] }] };
+  models: [
+    { provider: "codex", id: "sol", label: "GPT-6.1-Sol", thinkingOptions: [{ id: "medium", label: "Medium" }, { id: "high", label: "High" }] },
+    { provider: "codex", id: "astra", label: "GPT-6.2-Astra", thinkingOptions: [{ id: "medium", label: "Medium" }, { id: "high", label: "High" }] },
+  ] };
 
 beforeEach(() => {
-  vi.clearAllMocks(); runtime.agent.status = "idle"; runtime.agent.provider = "codex"; resetTimelineTailsForTests();
+  vi.clearAllMocks(); runtime.agent.status = "idle"; runtime.agent.provider = "codex";
+  runtime.agent.model = "sol"; runtime.agent.thinkingOptionId = "medium";
+  runtime.turnUsage.mockResolvedValue({ turns: [], sessionModels: undefined });
+  resetTimelineTailsForTests();
   runtime.hostFooter = false; resetHostTurnFooterForTests();
 });
 afterEach(() => {
@@ -92,6 +105,26 @@ describe.each(["web", "ios"] as const)("completed-turn toolbar on %s", (platform
       expect(renderer.root.findByProps({ testID: "reply-markdown" }).props.codexDirectives).toBe(["codex", "my-codex", "gemini", "grok"].includes(provider));
     } finally { await act(async () => renderer.unmount()); }
   });
+  // b3128cb2 dropped `streaming` from the reply's MarkdownView. The view then
+  // took every streaming reply as settled: an open fence counted as closed, so
+  // each chunk asked the daemon to highlight it again and swapped the block
+  // between local and daemon colours (Web CLS 0.03 -> 0.70 on the
+  // codeblock-streaming replay), and iOS drew streaming prose as native views
+  // again, the cost 50143ce1 had removed.
+  it.each([["streaming", true], ["complete", false]] as const)("tells the reply's Markdown whether it is still streaming (%s)", async (phase, streaming) => {
+    const refetch = vi.fn<PaseoAgentTimelineHandle["refetch"]>(async () => page([]));
+    const release = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "s", release: async () => {} });
+    runtime.api = { agents: { ref: () => ({ timeline: { refetch, subscribe: () => release } }) }, providers: { listModels: async () => catalog } };
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(LiveAssistantRenderer, {
+      agentId: "streaming-prop", theme, host: { id: "local", label: "Local" }, layout: { platform, compact: platform !== "web" },
+      timestamp: new Date(2000), item: { type: "plugin", kind: "omp-assistant", version: 1,
+        data: { text: "Here:\n\n```ts\nconst a = 1;", phase } },
+    } satisfies PluginTimelineItemProps<LiveAssistantPayload>)); });
+    try {
+      expect(renderer.root.findByProps({ testID: "reply-markdown" }).props.streaming).toBe(streaming);
+    } finally { await act(async () => renderer.unmount()); }
+  });
   it("shows the turn end time while matching the reply by its original timestamp", async () => {
     const startedAt = new Date(2026, 9, 16, 9, 1, 0).getTime();
     const replyAt = startedAt + 10000;
@@ -101,6 +134,10 @@ describe.each(["web", "ios"] as const)("completed-turn toolbar on %s", (platform
       entry({ type: "assistant_message", text: "answer" }, 2, replyAt, "one"),
       entry({ type: "reasoning", text: "later activity" }, 3, endedAt, "one"),
     ]));
+    runtime.turnUsage.mockResolvedValue({
+      turns: [{ turnId: "one", startedAt, endedAt, model: "sol", thinkingOptionId: "medium" }],
+      sessionModels: undefined,
+    });
     const release = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "s", release: async () => {} });
     runtime.api = { agents: { ref: () => ({ timeline: { refetch, subscribe: () => release } }) },
       providers: { listModels: async () => catalog } };
@@ -128,6 +165,29 @@ describe.each(["web", "ios"] as const)("completed-turn toolbar on %s", (platform
       expect(refetch).toHaveBeenCalledTimes(1);
       expect(refetch).toHaveBeenCalledWith({ direction: "tail", projection: "projected", limit: 50 });
     } finally { act(() => renderer.unmount()); }
+  });
+
+  it("draws no footer while the reply footer setting is off and draws it again when turned back on", async () => {
+    const refetch = vi.fn<PaseoAgentTimelineHandle["refetch"]>(async () => page([
+      entry({ type: "user_message", text: "prompt" }, 1, 1000, "one"),
+      entry({ type: "assistant_message", text: "answer" }, 2, 2000, "one"),
+    ]));
+    const release = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "s", release: async () => {} });
+    runtime.api = { agents: { ref: () => ({ timeline: { refetch, subscribe: () => release } }) }, providers: { listModels: async () => catalog } };
+    updateEnhancerPreferences({ showReplyFooter: false });
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(LiveAssistantRenderer, {
+      agentId: "footer-toggle", theme, host: { id: "local", label: "Local" }, layout: { platform, compact: platform !== "web" },
+      timestamp: new Date(2000), item: { type: "plugin", kind: "omp-assistant", version: 1, data: { text: "answer", phase: "complete" } },
+    } satisfies PluginTimelineItemProps<LiveAssistantPayload>)); });
+    try {
+      expect(renderer.root.findByProps({ testID: "reply-markdown" }).props.children).toBe("answer");
+      expect(renderer.root.findAllByType(AssistantFooter)).toHaveLength(0);
+      await act(async () => updateEnhancerPreferences({ showReplyFooter: true }));
+      expect(renderer.root.findAllByType(AssistantFooter)).toHaveLength(1);
+      await act(async () => updateEnhancerPreferences({ showReplyFooter: false }));
+      expect(renderer.root.findAllByType(AssistantFooter)).toHaveLength(0);
+    } finally { act(() => renderer.unmount()); resetEnhancerPreferences(); }
   });
 
   it.each([false, true])("hands Copy and the time to a 0.17.5 host footer and sits last above it (host footer=%s)", async (hostFooter) => {
@@ -382,6 +442,13 @@ describe.each(["web", "ios"] as const)("completed-turn toolbar on %s", (platform
       entry({ type: "user_message", text: "two" }, 4, 4000, "two"),
       entry({ type: "assistant_message", text: "second final" }, 5, 5000, "two")];
     const refetch = vi.fn<PaseoAgentTimelineHandle["refetch"]>(async () => page(entries));
+    runtime.turnUsage.mockResolvedValue({
+      turns: [
+        { turnId: "one", startedAt: 1000, endedAt: 3000, model: "sol", thinkingOptionId: "medium" },
+        { turnId: "two", startedAt: 4000, endedAt: 5000, model: "sol", thinkingOptionId: "medium" },
+      ],
+      sessionModels: undefined,
+    });
     const release = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "s", release: async () => {} });
     const subscribe = vi.fn<PaseoAgentTimelineHandle["subscribe"]>(() => release);
     const listModels = vi.fn(async () => catalog);
@@ -419,9 +486,64 @@ describe.each(["web", "ios"] as const)("completed-turn toolbar on %s", (platform
       await act(async () => { footers()[0]!.findByProps({ accessibilityLabel: "Copy reply" }).props.onPress(); });
       expect(runtime.copyText).toHaveBeenCalledExactlyOnceWith("first final");
     } finally {
-      act(() => renderer.unmount());
+      await act(async () => renderer.unmount());
     }
     expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps each completed turn's own model and thinking level when the composer model changes", async () => {
+    const entries = [
+      entry({ type: "user_message", text: "first prompt" }, 1, 1000, "one"),
+      entry({ type: "assistant_message", text: "first answer" }, 2, 2000, "one"),
+      entry({ type: "user_message", text: "second prompt" }, 3, 3000, "two"),
+      entry({ type: "assistant_message", text: "second answer" }, 4, 4000, "two"),
+    ];
+    const refetch = vi.fn<PaseoAgentTimelineHandle["refetch"]>(async () => page(entries));
+    runtime.turnUsage.mockResolvedValue({
+      turns: [
+        { turnId: "one", startedAt: 1000, endedAt: 2000, model: "sol", thinkingOptionId: "medium" },
+        { turnId: "two", startedAt: 3000, endedAt: 4000, model: "astra", thinkingOptionId: "high" },
+      ],
+      sessionModels: undefined,
+    });
+    const release = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "s", release: async () => {} });
+    runtime.api = {
+      agents: { ref: () => ({ timeline: { refetch, subscribe: () => release } }) },
+      providers: { listModels: async () => catalog },
+    };
+    const row = (text: string, at: number) => React.createElement(LiveAssistantRenderer, {
+      agentId: "composer-switch", theme, host: { id: "local", label: "Local" },
+      layout: { platform, compact: platform !== "web" }, timestamp: new Date(at),
+      item: { type: "plugin", kind: "omp-assistant", version: 1, data: { text, phase: "complete" } }, key: at,
+    } satisfies PluginTimelineItemProps<LiveAssistantPayload> & { key: number });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(React.Fragment, null, row("first answer", 2000), row("second answer", 4000)));
+    });
+    const readFooters = () => renderer.root.findAllByType(AssistantFooter).map((node) => ({
+      text: node.props.text,
+      modelId: node.props.modelId,
+      modelName: node.props.modelName,
+      thinkingLabel: node.props.thinkingLabel,
+    }));
+    try {
+      expect(readFooters()).toEqual([
+        { text: "first answer", modelId: "sol", modelName: "GPT-6.1-Sol", thinkingLabel: "Medium" },
+        { text: "second answer", modelId: "astra", modelName: "GPT-6.2-Astra", thinkingLabel: "High" },
+      ]);
+      // Switching the composer model and thinking level must not change any completed turn's footer.
+      await act(async () => {
+        runtime.agent.model = "astra";
+        runtime.agent.thinkingOptionId = "high";
+        for (const listener of runtime.listeners) listener();
+      });
+      expect(readFooters()).toEqual([
+        { text: "first answer", modelId: "sol", modelName: "GPT-6.1-Sol", thinkingLabel: "Medium" },
+        { text: "second answer", modelId: "astra", modelName: "GPT-6.2-Astra", thinkingLabel: "High" },
+      ]);
+    } finally {
+      act(() => renderer.unmount());
+    }
   });
 
   it("renders system and provider error replies in the warning tone", async () => {

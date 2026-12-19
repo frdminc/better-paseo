@@ -1,14 +1,17 @@
 import { useCallback, useSyncExternalStore } from "react";
-import type { DetailsApi, DetailsForm, DetailsState, Detent } from "./contracts";
+import type { DetailsApi, DetailsForm, DetailsFrame, DetailsState, Detent } from "./contracts";
+import type { PreviewMemory } from "../ui/preview-memory";
 import { getBlock, getBlockList } from "./block-registry";
 import { orderBlocks } from "./navigation";
 
 export const MARKER_LINGER_MS = 1200;
 
-const CLOSED: DetailsState = { openId: null, independent: false, form: "drawer", detent: "fit", fullscreen: false, lingerId: null, docked: false };
+const NO_FRAMES: readonly DetailsFrame[] = [];
+const CLOSED: DetailsState = { openId: null, independent: false, form: "drawer", detent: "fit", fullscreen: false, lingerId: null, docked: false, back: NO_FRAMES, restored: null };
 
 interface AgentDetailsStore {
   state: DetailsState;
+  pendingOpen: object | null;
   lingerUntil: number;
   lingerTimer: ReturnType<typeof setTimeout> | null;
   navigableOverrides: Map<string, boolean>;
@@ -23,6 +26,7 @@ function storeFor(agentId: string): AgentDetailsStore {
   if (!store) {
     store = {
       state: CLOSED,
+      pendingOpen: null,
       lingerUntil: 0,
       lingerTimer: null,
       navigableOverrides: new Map(),
@@ -50,7 +54,7 @@ function updateState(agentId: string, next: DetailsState, nextLingerUntil: numbe
   if (
     previous.openId === next.openId && previous.form === next.form && previous.detent === next.detent &&
     previous.fullscreen === next.fullscreen && previous.lingerId === next.lingerId && previous.independent === next.independent && previous.docked === next.docked &&
-    previousUntil === nextLingerUntil
+    previous.back === next.back && previous.restored === next.restored && previousUntil === nextLingerUntil
   ) return;
 
   store.state = next;
@@ -103,9 +107,41 @@ function step(agentId: string, direction: -1 | 1): void {
   if (target) detailsApi.open(agentId, target.id);
 }
 
+function frameOf(state: DetailsState, id: string): DetailsFrame {
+  return { id, independent: state.independent, detent: state.detent, fullscreen: state.fullscreen, docked: state.docked === true, memory: null };
+}
+
+/**
+ * The shell records a stacked view's scroll and wrap as it lets go of it
+ * (the scroll reaches its memory only while it is drawn).
+ */
+export function keepFrameMemory(agentId: string, id: string, memory: PreviewMemory | null): boolean {
+  const frame = stores.get(agentId)?.state.back?.find((candidate) => candidate.id === id);
+  if (!frame) return false;
+  // A view never scrolled reports "on the newest output" at offset 0: it comes back at its top.
+  frame.memory = memory && { ...memory, tail: memory.tail && memory.offset > 0 };
+  return true;
+}
+
+/** A block read may open the panel only while it is the latest open or close action. */
+export function beginDetailsOpen(agentId: string): () => boolean {
+  const store = storeFor(agentId);
+  const request = {};
+  store.pendingOpen = request;
+  return () => {
+    if (store.pendingOpen !== request) return false;
+    store.pendingOpen = null;
+    return true;
+  };
+}
+
 export const detailsApi: DetailsApi = {
   open(agentId, id, options) {
+    // A retained tab can stop receiving layout events while it still owns the shell.
+    const lease = hostLeases.get(agentId);
+    if (lease) electHost(lease, true);
     const store = storeFor(agentId);
+    store.pendingOpen = null;
     const previous = store.state;
     setNavigationOverride(agentId, id, options?.navigable);
     // A docked panel stays docked while it steps to other blocks; a fresh open without a form does not dock.
@@ -135,15 +171,25 @@ export const detailsApi: DetailsApi = {
       clearLingerTimer(store);
     }
 
+    // A link inside the panel keeps the view it opened over; any other open starts afresh.
+    // Opening a view already on the stack returns to it rather than stacking it twice.
+    const frames = previous.back ?? NO_FRAMES;
+    const stacked = frames.findIndex((frame) => frame.id === id);
+    const push = options?.push === true && previous.openId !== null;
+    const back = stacked >= 0 ? frames.slice(0, stacked)
+      : push ? [...frames, frameOf(previous, previous.openId!)] : NO_FRAMES;
+
     updateState(agentId, {
       ...previous,
       openId: id,
-      independent: options?.independent ?? false,
+      independent: options?.independent ?? (push ? previous.independent : false),
       form: options?.form ?? previous.form,
       docked,
       detent: options?.detent ?? (previous.openId === null ? "fit" : previous.detent),
       fullscreen: previous.openId === null ? false : previous.fullscreen,
       lingerId,
+      back,
+      restored: null,
     }, lingerUntil);
     if (replaceLinger && lingerId !== null) scheduleLinger(agentId, lingerId, lingerUntil);
     if (previous.openId !== id) getBlock(agentId, id)?.onOpen?.();
@@ -151,11 +197,12 @@ export const detailsApi: DetailsApi = {
 
   close(agentId, options) {
     const store = storeFor(agentId);
+    store.pendingOpen = null;
     const previous = store.state;
     if (previous.openId === null) return;
     if (options?.clearMarker) {
       clearLingerTimer(store);
-      updateState(agentId, { ...previous, openId: null, lingerId: null }, 0);
+      updateState(agentId, { ...previous, openId: null, lingerId: null, back: NO_FRAMES, restored: null }, 0);
       if (previous.independent) {
         store.lingerTimer = setTimeout(() => {
           store.lingerTimer = null;
@@ -165,8 +212,33 @@ export const detailsApi: DetailsApi = {
       return;
     }
     const lingerUntil = Date.now() + MARKER_LINGER_MS;
-    updateState(agentId, { ...previous, openId: null, lingerId: previous.openId }, lingerUntil);
+    updateState(agentId, { ...previous, openId: null, lingerId: previous.openId, back: NO_FRAMES, restored: null }, lingerUntil);
     scheduleLinger(agentId, previous.openId, lingerUntil);
+  },
+
+  back(agentId) {
+    const store = storeFor(agentId);
+    const previous = store.state;
+    // A view whose block has gone since cannot be drawn: return past it.
+    const frames = (previous.back ?? NO_FRAMES).filter((candidate) => getBlock(agentId, candidate.id) !== null);
+    const frame = frames[frames.length - 1];
+    if (previous.openId === null || !frame) return false;
+    store.pendingOpen = null;
+    const lingerUntil = Date.now() + MARKER_LINGER_MS;
+    updateState(agentId, {
+      ...previous,
+      openId: frame.id,
+      independent: frame.independent,
+      detent: frame.detent,
+      fullscreen: frame.fullscreen,
+      docked: frame.docked,
+      lingerId: previous.openId,
+      back: frames.slice(0, -1),
+      restored: { id: frame.id, memory: frame.memory },
+    }, lingerUntil);
+    scheduleLinger(agentId, previous.openId, lingerUntil);
+    getBlock(agentId, frame.id)?.onOpen?.();
+    return true;
   },
 
   step,
@@ -230,6 +302,13 @@ export function useIndependentDetails(agentId: string): boolean {
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
+/** Subscribe only to whether any panel is open. */
+export function useDetailsOpen(agentId: string): boolean {
+  const subscribe = useCallback((listener: () => void) => subscribeDetails(agentId, listener), [agentId]);
+  const snapshot = useCallback(() => (stores.get(agentId)?.state.openId ?? null) !== null, [agentId]);
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
+}
+
 /** The current row stays on; the last row lingers for 1.2 seconds after close or switch. */
 export function useMarkerPhase(agentId: string, id: string): "off" | "on" | "linger" {
   const subscribe = useCallback((listener: () => void) => subscribeMarker(agentId, id, listener), [agentId, id]);
@@ -243,10 +322,13 @@ export function useMarkerPhase(agentId: string, id: string): "off" | "on" | "lin
 interface LeaseClaim {
   slotKey: string;
   active: boolean;
+  eligible: boolean;
+  visible?: () => boolean;
 }
 
 interface HostLease {
   claims: LeaseClaim[];
+  holder: LeaseClaim | null;
   listeners: Set<() => void>;
 }
 
@@ -255,32 +337,46 @@ const hostLeases = new Map<string, HostLease>();
 function leaseFor(agentId: string): HostLease {
   let lease = hostLeases.get(agentId);
   if (!lease) {
-    lease = { claims: [], listeners: new Set() };
+    lease = { claims: [], holder: null, listeners: new Set() };
     hostLeases.set(agentId, lease);
   }
   return lease;
 }
 
-/** The first mounted host slot owns the shell until it releases the lease. */
+function electHost(lease: HostLease, recheck = false): void {
+  const available = (claim: LeaseClaim) => recheck && claim.visible ? claim.visible() : claim.eligible;
+  if (lease.holder?.active && available(lease.holder)) return;
+  const next = lease.claims.find(available) ?? null;
+  if (next === lease.holder) return;
+  lease.holder = next;
+  lease.listeners.forEach((listener) => listener());
+}
+
+/** The first eligible host slot owns the shell until it hides or unmounts. */
 export function claimHostLease(
   agentId: string,
   slotKey: string,
-): { held(): boolean; release(): void; subscribe(listener: () => void): () => void } {
+  eligible = true,
+  visible?: () => boolean,
+): { held(): boolean; setEligible(eligible: boolean): void; release(): void; subscribe(listener: () => void): () => void } {
   const lease = leaseFor(agentId);
-  const claim: LeaseClaim = { slotKey, active: true };
-  const wasUnclaimed = lease.claims.length === 0;
+  const claim: LeaseClaim = { slotKey, active: true, eligible, visible };
   lease.claims.push(claim);
-  if (wasUnclaimed) lease.listeners.forEach((listener) => listener());
+  if (eligible) electHost(lease);
 
   return {
-    held: () => claim.active && lease.claims[0] === claim,
+    held: () => lease.holder === claim,
+    setEligible(next) {
+      if (!claim.active || claim.eligible === next) return;
+      claim.eligible = next;
+      electHost(lease);
+    },
     release() {
       if (!claim.active) return;
       claim.active = false;
-      const wasHolder = lease.claims[0] === claim;
       const index = lease.claims.indexOf(claim);
       if (index >= 0) lease.claims.splice(index, 1);
-      if (wasHolder) lease.listeners.forEach((listener) => listener());
+      if (lease.holder === claim) electHost(lease);
     },
     subscribe(listener) {
       lease.listeners.add(listener);

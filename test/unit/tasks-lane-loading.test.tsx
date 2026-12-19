@@ -52,6 +52,7 @@ function boardFor(tasks: TasksHandle, query: string): BoardController {
     settings: DEFAULT_TASKS_SETTINGS, laneWidth: DEFAULT_TASKS_SETTINGS.board.laneWidth,
     laneOrder: LANE_ORDER, params: { ...EMPTY_PARAMS, query },
     defaults: { hideSubtasks: false, doneWindow: "all" },
+    hosts: { options: [], merged: false },
     tasks, lanes, hidden: Object.fromEntries(LANE_ORDER.map((id) => [id, tasks.lanes[id].cards.length - lanes[id].cards.length])) as Record<LaneId, number>,
     callbacks: { onReveal: noop }, visible: false, highlighted: null,
     cardById: (id: string) => tasks.byId.get(id),
@@ -150,7 +151,8 @@ describe("history lane loading", () => {
     const fake = createFakePaseo();
     const original = fake.paseo.agents.list.bind(fake.paseo.agents);
     let land!: () => void;
-    vi.spyOn(fake.paseo.agents, "list").mockImplementation((options) => options?.subscribe && options.filter?.statuses?.includes("idle")
+    // The done list only: the waiting list (Paseo's status order) is part of the active board.
+    vi.spyOn(fake.paseo.agents, "list").mockImplementation((options) => options?.subscribe && options.filter?.statuses?.includes("idle") && options.sort?.[0]?.key !== "status_priority"
       ? new Promise((resolve) => { land = () => { void original(options).then(resolve); }; })
       : original(options));
     const mounted = await mount(fake, compact, "done", { doneWindow: "all", includeDone: true });

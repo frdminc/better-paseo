@@ -54,9 +54,9 @@ outside scrolling clips and within the viewport.
 - The board uses its own card and lane geometry: card 8
   (`CARD_RADIUS`), lane panel 5 (`PANEL_RADIUS`), detail card 12 (`DETAIL_CARD`), menu 12
   (`MENU.radius`), control rows 6, and circular icon-only toolbar buttons.
-- Lines: borders, dividers and pills are a hairline (`HAIRLINE`); action buttons are 0.5
-  (`BUTTON_LINE`, see [Buttons](#look)); a dashed subagent card and a card's inner block divider
-  are 1. `devicePixel()` gives one device pixel on the web.
+- Lines: borders, dividers and pills are a hairline (`HAIRLINE`); action buttons and a card's inner
+  block dividers are 0.5 (`BUTTON_LINE`, see [Buttons](#look)); a dashed subagent card is 1.
+  `devicePixel()` gives one device pixel on the web.
 
 ### Mobile bottom sheets
 
@@ -224,6 +224,24 @@ is distinct from task-status marks, notification counts and other semantic indic
 
 ## Icons
 
+### Website favicons
+
+Clip every website favicon to a circle in both themes. Use half the rendered diameter
+as the radius (50% in CSS). Keep the icon box, text gap and hit area unchanged.
+
+- Inline links, including table cells, use `linkFaviconSize` (87.5% of body text size,
+  rounded to the nearest point, minimum 12 pt). In iOS native prose, set the diameter
+  with `inlineImage.size` and the radius with `image.borderRadius`.
+- Link preview headers and individual search results use 16 pt icons. Web tool
+  headers and search source stacks use 14 pt icons.
+- Show up to three distinct search sources in result order. Each successive
+  icon sits on top of the previous one with 5 pt of overlap and a 1 pt
+  surface-coloured separator. One, two and three sources occupy 14, 23 and
+  32 pt respectively, followed by the same 6 pt gap to the label.
+- Where a dark-theme backing is present, keep it circular and extend it 1 pt
+  beyond the icon on every side. Keep the existing link and globe placeholders
+  during loading and on failure. Project icons retain their own shape.
+
 ### Icon and label consistency
 
 These rules apply to the named controls across desktop, tablet and phone, web and native, in light and dark themes. Other surfaces remain subject to their existing rules until audited. Touch targets and icon sizes may vary by platform. All values are logical points at the default text size; fixed gaps do not scale with larger text.
@@ -242,6 +260,14 @@ For these icon-only switches, the archive slash and hidden-subtask badge appear 
 Audit the remaining chat, settings and detail controls separately rather than treating them as automatic changes. Reconcile each implemented control's description here in the same change. Measure the actual icon box and wrappers; update fitting calculations with visual gaps. Check `en` and `zh`, large system text, dark and light themes, and desktop, tablet and phone. Mockups are not native-client verification.
 
 ### Timeline icon family
+
+Timeline cards use the code surface and a 6 pt corner radius. The compact header
+holds the title, status and icon actions. The body uses the card's width.
+Translate appears with the other header actions when translation is enabled and
+the card has a translatable body. Icon actions keep their accessible names and
+hover tips. Approval, submission and stop actions keep their visible labels.
+Codex writing cards keep their framed document layout and use icons for header
+actions.
 
 Every icon in the timeline is one line family: the host's Lucide set, drawn at the host's stroke.
 A tool row, a preview header, a hub or agent card all draw from it. Where a call belongs to a
@@ -428,9 +454,7 @@ Every tool call, notice and grouped call is one disclosure row (`DISCLOSURE_HEAD
   `CircleCheck`. Items: the running dot in progress, a success `Check` when done, a warning
   `TriangleAlert` when blocked, a 10 pt `foregroundSubtle` ring when pending. A done item is
   muted, never struck through.
-- **User message**: a right-aligned `surface2` bubble, radius 16 with a 2 tail at the top right,
-  padded 16, at the content size with a 1.4 line height, at most 560 wide (86% on a phone). Its
-  trailing line holds Copy, the rewind menu, the time and the usage.
+- **User message**: Paseo draws its native bubble with attachments and the rewind menu.
 - **Notice**: a row. Info is a muted `Info`, warning `TriangleAlert`, error `CircleX`, fatal
   `OctagonX` at weight 500; error and fatal add a 2 pt left rule. Long or technical text opens in
   a mono block on `surfaceCode`. The host's own background-job notice and error item both transform
@@ -457,8 +481,27 @@ Every tool call, notice and grouped call is one disclosure row (`DISCLOSURE_HEAD
 | Compact | 8 | 16 | body − 1 |
 | Terminal | 8 | 16 | mono, body − 2 |
 
-- Headings are weight 600; bullets are `•`, `◦`, `‣` by level; links are the accent, underlined;
-  quotes have a 2 pt left border and muted text, never italic.
+- For ordinary Markdown in conversations, sidebars, drawers, previews, translations
+  and settings, blend 70% of the active theme’s `foreground` with
+  30% of `foregroundMuted` in premultiplied sRGB. Apply this to prose and web inline
+  code in all three variants. Native inline code keeps its configured colour.
+  Use the theme’s `border` for horizontal rules, including message boundaries.
+  Read the resolved colours for built-in, automatic and custom themes. Keep the
+  existing colours for user prompts, links, warnings, reasoning, and tool rows.
+- Headings use weight 600. Bullets use `•`, `◦`, `‣` by level. Quotes have a 2 pt left
+  border and muted text, never italic.
+- Markdown links use the `link` colour (light `#2F5FB3`, dark `#7AA7F5`) and weight 600.
+  On desktop and web, hovering draws a dashed line under the label only (3 pt dash,
+  2 pt gap, 0.5 pt thick). Leave the favicon and arrow clear of the line.
+- On desktop and web, mark local `.html` and `.htm` links and HTTP(S) previews on
+  `127.0.0.1`, `localhost` or `[::1]` with a 45° arrow at the label’s upper right.
+  Use the link colour, rounded ends and a 1.35 stroke on an 8 × 8 grid. The arrow
+  occupies 0.53 em with a 0.14 em gap. Its centre sits 0.07 em above the text centre.
+  Keep it with the last character, inside the link target and out of copied text.
+  Ordinary web links retain their existing favicon treatment.
+- Use the same link rules in conversations, Tasks message details and Markdown file
+  previews, including headings, lists, quotes and table cells. Keep the stylesheet
+  in `link-hover.ts` versioned by ID so another host’s older plugin cannot erase it.
 - Inline code is a `surface2` chip, radius 4, on the web. Native cannot pad inline text, so it
   draws the code colour at weight 600 instead.
 - Code blocks: `surfaceCode`, radius 6, no border. A 30 header (32 native) carries the language,
@@ -468,7 +511,7 @@ Every tool call, notice and grouped call is one disclosure row (`DISCLOSURE_HEAD
   the same resting background in both states, without a persistent selected fill. Keep normal
   hover, press and keyboard focus feedback and the control's accessibility state. Copy retains
   its temporary success icon.
-- Tables: a 1 pt frame, radius 6; the header row on `surface2` with muted weight-500 text;
+- Tables: a 1 pt frame, radius 6; the header row on `surface2` with weight-500 `foreground` text;
   all-numeric columns right-aligned; sideways scroll with the indicator shown only while
   scrolling. The copy control sits at the top left, a 30 pt square with the menu radius (10),
   closed or expanded. On the web it expands under the pointer (a long press on touch) to Copy

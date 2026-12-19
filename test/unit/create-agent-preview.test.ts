@@ -28,6 +28,9 @@ import { buildThemeTokens, withAlpha } from "../../client/components/theme-token
 import { Glyph } from "../../client/components/glyph";
 import { ToolPreviewContent } from "../../client/components/tool-callouts";
 import { HoverPreviewHeader, PreviewChromeContext, PreviewPanelSample } from "../../client/ui/hover-preview";
+import { PaseoToolCallout } from "../../client/components/paseo-tool-callouts";
+import { createBodyScroll } from "../../client/details/shell/body-handover";
+import { ProseRedrawContext } from "../../client/ui/prose-text";
 import { DetailsShellContext } from "../../client/details/contracts";
 import { ToolbarButton, ToolbarItem, TOOLBAR_TOOLTIP_MS } from "../../client/ui/toolbar-button";
 import { FooterDetails } from "../../client/components/footer-details";
@@ -47,6 +50,7 @@ import type { AgentMessage } from "../../client/tools/agent-message";
 
 import { publishTranslationSettings, resetTranslationSettingsStoreForTests } from "../../client/translation/settings-store";
 import { resetTranslationStoreForTests } from "../../client/translation/store";
+import { SelectionTranslationContext } from "../../client/translation/selection";
 import { StyleSheet } from "react-native";
 import { Dimensions } from "./helpers/rn-mock";
 import { seedMarkBitmaps } from "../../client/components/marks";
@@ -98,6 +102,37 @@ afterEach(() => {
 });
 
 describe("create_agent preview", () => {
+  it.each([
+    ["ios", "drawer", "created", false, true],
+    ["ios", "drawer", "created", true, false],
+    ["ios", "floating", "created", false, false],
+    ["ios", "drawer", "running", false, false],
+    ["android", "drawer", "created", false, false],
+  ] as const)("on %s %s with %s (raw %s), redraws only the created iPhone prompt at rest", (os, form, status, raw, redraw) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
+    const body = createBodyScroll();
+    const card = React.createElement(PaseoToolCallout, { tokens, compact: true, raw, data: {
+      id: "create", tool: "create_agent", createAgent: { status, title: "Review", provider: "claude", agentId, initialPrompt: prompt },
+    } });
+    act(() => { renderer = TestRenderer.create(React.createElement(DetailsShellContext.Provider, { value: { form } as never },
+      React.createElement(ProseRedrawContext.Provider, { value: body },
+        React.createElement(PreviewPanelSample, { tokens, children: card })))); });
+    const root = renderer!.root;
+    const strip = root.findByType(AgentIdentityStrip);
+    const markdown = () => raw ? root.findByType(PreviewLines) : root.findByType(MarkdownView);
+    const first = markdown();
+    body.slideIn();
+    expect(markdown()).toBe(first);
+    act(() => body.redraw());
+    const settled = markdown();
+    expect(settled === first).toBe(!redraw);
+    expect(settled.props.text).toBe(prompt);
+    expect(root.findByType(AgentIdentityStrip)).toBe(strip);
+    if (!raw && os === "ios") expect(settled.findAll((node) => String(node.type) === "EnrichedMarkdown")[0]?.props.selectable).toBe(true);
+    act(() => body.redraw());
+    expect(markdown()).toBe(settled);
+  });
+
   it.each(["web", "ios", "android"])("translates the full create prompt and restores the original on %s", async (os) => {
     (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
     publishTranslationSettings({ enabled: true, mode: "openai", endpoint: "https://example.test/v1", endpointModel: "test" }, "translation-test");
@@ -460,8 +495,12 @@ describe("agent status card presentation", () => {
     act(() => row.props.onPress());
     expect(renderer!.root.findAllByProps({ testID: "agent-status-title" })).toHaveLength(0);
     expect(renderer!.root.findByType(MarkdownView).props.text).toBe(statusBody);
-    // Inline, the long reply folds under "Show all"; the preview never folds.
+    // Inline, the long reply folds under "Show all" with one continuous gradient; the preview never folds.
     expect(renderer!.root.findByProps({ testID: "agent-body-folded" })).toBeDefined();
+    const fade = renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === "agent-body-fade");
+    expect(fade.children).toHaveLength(0);
+    const fadePaint = Object.assign({}, ...[fade.props.style].flat(Infinity));
+    expect(fadePaint.experimental_backgroundImage ?? fadePaint.backgroundImage).toMatch(/^linear-gradient\(to bottom, rgba\(/);
     expect(textOf(renderer!.toJSON())).toContain(`Show all · ${statusBody.split("\n").length} lines`);
   });
 
@@ -697,13 +736,56 @@ describe("whole detail translations", () => {
     (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
     configured();
     await act(async () => { renderer = TestRenderer.create(draw(agentTool("send_agent_prompt", { success: true }))); });
-    expect(renderer!.root.findByProps({ testID: "hover-preview-start" }).findAllByProps({ testID: "detail-translate" }).length).toBeGreaterThan(0);
+    expect(renderer!.root.findByProps({ testID: "hover-preview-start" }).findAllByProps({ testID: "detail-translate" })).toHaveLength(0);
+    // The translate button sits at the right, just after the copy buttons.
+    const end = renderer!.root.findByProps({ testID: "hover-preview-end" });
+    const order = end.findAll((node) => String(node.type) === "Pressable" && typeof node.props.testID === "string").map((node) => node.props.testID as string);
+    expect(order.indexOf("detail-translate")).toBeGreaterThan(-1);
+    expect(order.findIndex((id) => id !== "detail-translate")).toBeLessThan(order.indexOf("detail-translate"));
     await act(async () => translateButton().props.onPress({ stopPropagation() {} }));
     expect(host.rpc).toHaveBeenCalledWith(expect.objectContaining({ action: "start", text: statusBody, sourceKind: "user_message" }));
     expect(renderer!.root.findByType(MarkdownView).props.text).toBe("译文\n\n完整内容");
     await press("Copy prompt");
     expect(clipboard.copyText).toHaveBeenLastCalledWith(statusBody);
     await act(async () => translateButton().props.onPress({ stopPropagation() {} }));
+    expect(renderer!.root.findByType(MarkdownView).props.text).toBe(statusBody);
+  });
+
+  it.each(["web", "ios", "android"])("translates agent messages in previews and preserves raw and copy sources on %s", async (os) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
+    configured();
+    const data = statusView("message");
+    await act(async () => { renderer = TestRenderer.create(draw(data)); });
+    expect(host.rpc).not.toHaveBeenCalled();
+    await act(async () => translateButton().props.onPress({ stopPropagation() {} }));
+    expect(host.rpc).toHaveBeenCalledWith(expect.objectContaining({ action: "start", agentId: "parent-agent",
+      text: statusBody, sourceKind: "user_message" }));
+    expect(renderer!.root.findByType(MarkdownView).props.text).toBe("译文\n\n完整内容");
+    expect(data.agentStatus?.body).toBe(statusBody);
+    await press("Copy result");
+    expect(clipboard.copyText).toHaveBeenLastCalledWith(statusBody);
+    await press("Show raw text");
+    expect(renderer!.root.findByType(PreviewLines).props.text).toBe(statusBody);
+    await press("Render Markdown");
+    expect(renderer!.root.findByType(MarkdownView).props.text).toBe("译文\n\n完整内容");
+    await act(async () => translateButton().props.onPress({ stopPropagation() {} }));
+    expect(renderer!.root.findByType(MarkdownView).props.text).toBe(statusBody);
+    expect(host.rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["web", "ios", "android"])("translates the full folded agent message from its timeline card on %s", async (os) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
+    configured();
+    const data = statusView("message");
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SelectionTranslationContext.Provider, {
+      value: { agentId: "parent-agent", kind: "user_message", streaming: false },
+    }, React.createElement(ToolCallout, { data, tokens, timelineCard: true, defaultExpanded: true }))); });
+    expect(renderer!.root.findAllByProps({ testID: "agent-body-folded" }).length).toBeGreaterThan(0);
+    const button = () => renderer!.root.find((node) => String(node.type) === "Pressable" && node.props.testID === "tool-card-translate");
+    await act(async () => button().props.onPress({ stopPropagation() {} }));
+    expect(host.rpc).toHaveBeenCalledWith(expect.objectContaining({ agentId: "parent-agent", text: statusBody, sourceKind: "user_message" }));
+    expect(renderer!.root.findByType(MarkdownView).props.text).toBe("译文\n\n完整内容");
+    await act(async () => button().props.onPress({ stopPropagation() {} }));
     expect(renderer!.root.findByType(MarkdownView).props.text).toBe(statusBody);
   });
 
@@ -737,6 +819,31 @@ describe("whole detail translations", () => {
     await act(async () => translateButton().props.onPress({ stopPropagation() {} }));
     expect(host.rpc).toHaveBeenCalledTimes(3);
     expect(host.rpc.mock.calls[2]![0]).toEqual(expect.objectContaining({ text: "Updated result" }));
+  });
+
+  it("dims the preview's content while its translation runs", async () => {
+    configured();
+    let finish!: () => void;
+    host.rpc.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ state: "done", translation: "译文", targetLanguageCode: "zh-CN", origin: "https://example.test", model: "test" });
+    }));
+    const data = classifyTool({ callId: "create-dim", name: "paseo.create_agent", status: "completed", detail: {
+      type: "unknown", input: { title: "Review", provider: "cursor", initialPrompt: prompt }, output: agentId,
+    } });
+    await act(async () => { renderer = TestRenderer.create(draw(data)); });
+    const opacity = () => StyleSheet.flatten(renderer!.root.findByProps({ testID: "tool-preview-content" }).props.style)?.opacity;
+    expect(opacity()).toBeUndefined();
+    await act(async () => translateButton("create-agent-prompt-translate").props.onPress({ stopPropagation() {} }));
+    expect(opacity()).toBe(0.55);
+    // The toolbar does not dim with the text.
+    expect(renderer!.root.findByProps({ testID: "tool-preview-content" }).findAllByProps({ testID: "create-agent-prompt-translate" })).toHaveLength(0);
+    await act(async () => { finish(); });
+    expect(opacity()).toBeUndefined();
+    expect(renderer!.root.findByType(MarkdownView).props.text).toBe("译文");
+    act(() => { publishTranslationSettings({ enabled: false }, "preview-off"); });
+    expect(renderer!.root.findByType(MarkdownView).props.text).toBe(prompt);
+    expect(opacity()).toBeUndefined();
+    expect(renderer!.root.findAllByProps({ testID: "create-agent-prompt-translate" })).toHaveLength(0);
   });
 
   it("keeps the original raw text after translating a create prompt", async () => {

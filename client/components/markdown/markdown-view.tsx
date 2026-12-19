@@ -10,6 +10,7 @@ import { blockKind, lexBlock, warmLexer } from "./lex";
 import { repairTail } from "./repair";
 import type { RenderContext } from "./render/context";
 import { useLinkServices } from "../use-link-card";
+import { anchorsReplyTranslation } from "./render/first-line";
 import { MdBlock } from "./render/md-block";
 import { buildStyles, variantMetrics, type MarkdownTextTone, type MarkdownVariant } from "./render/styles";
 import { TextZoomContext, useZoomedTokens } from "../../ui/text-zoom";
@@ -29,6 +30,12 @@ export interface MarkdownViewProps {
   text: string;
   /** Interpret structured directives in an assistant reply. */
   codexDirectives?: boolean;
+  /**
+   * An assistant reply, from any provider: the Feishu bridge's markup in it is
+   * drawn (an opening turn phase tag as a status chip, a `feishu-decision`
+   * block as a card). User messages and other prose leave it as written.
+   */
+  assistantReply?: boolean;
   /** Optional inline decoration, leaving Markdown layout and parsing intact. */
   renderText?(text: string): React.ReactNode;
   /** False for a continuation row of the same reply. */
@@ -53,8 +60,12 @@ export interface MarkdownViewProps {
   quiet?: boolean;
   /** Warning displays system/API error replies in a tinted card. */
   tone?: MarkdownTextTone;
+  /** Extra trailing padding inside a warning card to clear an overlaid corner action. */
+  warningActionInset?: number;
   /** Whether native double-tap block selection is enabled. */
   blockSelection?: boolean;
+  replyGutter?: number;
+  replyProseAction?: React.ReactNode;
   /**
    * Metrics base instead of the reply's content size. Tool and thought prose
    * pass `blockProseBase`, which equals the content size at the default block
@@ -64,7 +75,7 @@ export interface MarkdownViewProps {
   /** The timeline reply’s file images, including across virtual rows. */
   imagePaths?: readonly string[];
   /** Press on a file path in the prose. */
-  onRevealPath?: (path: string) => void;
+  onRevealPath?: (path: string, onMissing?: () => void) => void;
   /** Debug only: names this message so the perf probes can track it across chunks. */
   probeId?: string;
 }
@@ -96,6 +107,7 @@ function split(text: string, cache: BlockCache, streaming: boolean, codex: boole
 export function MarkdownView({
   text,
   codexDirectives = false,
+  assistantReply = false,
   renderText,
   firstBlock = true,
   openingRuleMargin = 0,
@@ -107,7 +119,10 @@ export function MarkdownView({
   compact = false,
   quiet = false,
   tone = "default",
+  warningActionInset,
   blockSelection = true,
+  replyGutter,
+  replyProseAction,
   size,
   onRevealPath,
   imagePaths,
@@ -174,13 +189,15 @@ export function MarkdownView({
       collapseCode,
       plainProse,
       codexDirectives,
+      assistantReply,
       blockSelection,
+      replyGutter,
       onRevealPath,
       imagePaths,
       renderText,
       links,
     }),
-    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, blockSelection, onRevealPath, imagePaths, renderText, links],
+    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, assistantReply, blockSelection, replyGutter, onRevealPath, imagePaths, renderText, links],
   );
 
   // A streamed chunk changes the tail and leaves every block before it as it
@@ -195,24 +212,33 @@ export function MarkdownView({
     const before = drawn.current?.context === context && drawn.current.firstBlock === firstBlock ? drawn.current.blocks : null;
     const last = displayBlocks.length - 1;
     const openingRule = openingRuleMargin !== 0 ? displayBlocks.findIndex((block) => block.trim() !== "") : -1;
+    const leadingContent = displayBlocks.findIndex((raw, index) =>
+      lexBlock(raw, streaming && index === last, codexDirectives).some((token) =>
+        token.type !== "space" && token.type !== "def" && token.type !== "hr"));
+    const actionIndex = replyProseAction ? displayBlocks.findIndex((raw, index) =>
+      lexBlock(raw, streaming && index === last, codexDirectives).some(anchorsReplyTranslation)) : -1;
     const next = displayBlocks.map((raw, index): DrawnBlock => {
       const open = streaming && index === last;
       const ruleMargin = index === openingRule ? openingRuleMargin : 0;
+      const replyAction = index === actionIndex ? replyProseAction : undefined;
+      const leading = index === leadingContent;
       const previous = before?.[index];
-      if (previous && previous.raw === raw && previous.open === open && previous.ruleMargin === ruleMargin) return previous;
+      if (previous && previous.raw === raw && previous.open === open && previous.ruleMargin === ruleMargin && previous.replyAction === replyAction && previous.leading === leading) return previous;
       return {
         raw,
         open,
+        leading,
         ruleMargin,
+        replyAction,
         node: (
           <MdBlock key={`b${index}`} id={`b${index}`} raw={raw} open={open} first={firstBlock && index === 0}
-            openingRuleMargin={ruleMargin} context={context} />
+            leading={leading} openingRuleMargin={ruleMargin} replyAction={replyAction} context={context} />
         ),
       };
     });
     drawn.current = { context, firstBlock, blocks: next };
     return next.map((block) => block.node);
-  }, [displayBlocks, streaming, context, firstBlock, openingRuleMargin]);
+  }, [displayBlocks, streaming, context, firstBlock, openingRuleMargin, replyProseAction, codexDirectives]);
 
   // On web the selection bar is DOM and reads the conversation a selection
   // belongs to from the surface it was made in.
@@ -235,7 +261,11 @@ export function MarkdownView({
       ref={web && scope ? bindScope : undefined}
       {...(web ? null : blockSelection ? markdownTapProps : tableTapProps)}
       {...(scopeData ? surfaceProps(surface, { dataSet: scopeData } as never) : surface)}
-      style={[styles.root, !firstBlock && { paddingTop: listContinuation ? metrics.itemGap : metrics.blockGap }]}
+      style={[
+        styles.root,
+        tone === "warning" && warningActionInset !== undefined && { paddingRight: warningActionInset },
+        !firstBlock && { paddingTop: listContinuation ? metrics.itemGap : metrics.blockGap },
+      ]}
     >
       {nodes}
     </View>
@@ -245,7 +275,9 @@ export function MarkdownView({
 interface DrawnBlock {
   raw: string;
   open: boolean;
+  leading: boolean;
   ruleMargin: number;
+  replyAction?: React.ReactNode;
   node: React.ReactNode;
 }
 

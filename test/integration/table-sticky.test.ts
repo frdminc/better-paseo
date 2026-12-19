@@ -16,7 +16,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Browser, Page } from "playwright-core";
 import { IMAGE_PADDING } from "../../client/ui/element-image";
 import { connect, createPrivateDaemon, installDirectoryPlugin, paseo, paseoBin, type Connection, type PrivateDaemon } from "./helpers/real-daemon";
-import { connectPage, launchChrome, serveWebHost, webHostAvailable } from "./helpers/web-host";
+import { allowPlugin, connectPage, launchChrome, serveWebHost, webHostAvailable } from "./helpers/web-host";
 import { pluginCopy } from "./helpers/plugin-copy";
 
 const PROVIDER = "bp-footer";
@@ -113,7 +113,7 @@ describe.skipIf(!runnable)("a table's copy control pinned in the real web client
     const cwd = path.join(daemon.home, "work");
     fs.mkdirSync(cwd, { recursive: true });
     connection = await connect(daemon.host, "better-paseo-table-sticky");
-    const agent = await connection.api.agents.create({ config: { provider: `${PROVIDER}/footer` }, cwd, title: "table sticky", prompt: "table:60" });
+    const agent = await connection.api.agents.create({ config: { provider: `${PROVIDER}/footer` }, cwd, title: "table sticky", prompt: "table:60-wide" });
     await settle(agent.id);
     // Enough after the table for the timeline to scroll its end up to the top.
     await connection.api.agents.ref(agent.id).send("table:30");
@@ -124,6 +124,7 @@ describe.skipIf(!runnable)("a table's copy control pinned in the real web client
     page = connected.page;
     errors = connected.errors;
     await page.goto(`${web.url}/h/${connected.serverId}/agent/${agent.id}`);
+    await allowPlugin(page);
     await page.locator('[data-testid="table-sticky-corner"]').first().waitFor({ state: "attached", timeout: 120_000 });
     await page.waitForTimeout(2_000);
   }, 900_000);
@@ -135,6 +136,28 @@ describe.skipIf(!runnable)("a table's copy control pinned in the real web client
     await daemon?.dispose();
     if (plugin) fs.rmSync(plugin, { recursive: true, force: true });
   }, 120_000);
+
+  it("wraps long prose beside a linked hash without horizontal scrolling", async () => {
+    const frame = page.getByTestId("markdown-table-frame").first();
+    const dimensions = await frame.evaluate((element) => {
+      const cells = Array.from(element.querySelectorAll<HTMLElement>('[data-table-cell-column="1"]'));
+      let scroll = element.parentElement!;
+      while (!/auto|scroll/.test(getComputedStyle(scroll).overflowX)) scroll = scroll.parentElement!;
+      scroll.scrollLeft = scroll.scrollWidth;
+      const offset = scroll.scrollLeft;
+      scroll.scrollLeft = 0;
+      return {
+        offset,
+        hash: element.querySelectorAll<HTMLElement>('[data-table-cell-column="0"]').item(cells.length - 1).innerText,
+        heights: cells.slice(1).map((cell) => cell.offsetHeight),
+        widths: cells.map((cell) => cell.offsetWidth),
+      };
+    });
+    expect(dimensions.hash).toContain("4b4e47e584");
+    expect(dimensions.offset).toBe(0);
+    expect(new Set(dimensions.widths).size).toBe(1);
+    expect(Math.max(...dimensions.heights)).toBeGreaterThan(dimensions.heights[0]! + 2);
+  });
 
   it("stays at the table's corner while the table's top is in view", async () => {
     const start = (await place(page))!;
@@ -204,6 +227,8 @@ describe.skipIf(!runnable)("a table's copy control pinned in the real web client
     const fill = () => menu.evaluate((element) => getComputedStyle(element).backgroundColor);
     const rest = await fill();
     await menu.hover();
+    // The web host may commit the hover fill on a later animation frame.
+    await menu.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     await page.waitForTimeout(250);
     const hovered = await fill();
     expect(hovered, `at rest ${rest}`).not.toBe(rest);
@@ -239,10 +264,11 @@ describe.skipIf(!runnable)("a table's copy control pinned in the real web client
     const size = await frame.evaluate((element) => {
       const rows = Array.from(element.querySelectorAll('[data-table-cell-column="0"]'));
       const height = [0, 1, 4].reduce((sum, row) => sum + rows[row]!.parentElement!.getBoundingClientRect().height, 0);
-      const { borderTopWidth, borderBottomWidth } = getComputedStyle(element);
+      // The picture is the frame's inside; its border is redrawn as a hairline on the edge.
+      const { borderLeftWidth, borderRightWidth } = getComputedStyle(element);
       return {
-        width: (element as HTMLElement).offsetWidth,
-        height: Math.ceil(height + parseFloat(borderTopWidth) + parseFloat(borderBottomWidth)),
+        width: Math.ceil((element as HTMLElement).offsetWidth - parseFloat(borderLeftWidth) - parseFloat(borderRightWidth)),
+        height: Math.ceil(height),
         scale: Math.max(2, devicePixelRatio),
       };
     });
@@ -297,7 +323,8 @@ describe.skipIf(!runnable)("a table's copy control pinned in the real web client
         const size = {
           width: image.width, height: image.height,
           outside: alpha(0, 0),
-          shadow: alpha(image.width / 2, image.height - (padding - 3) * scale),
+          // A task card's resting shadow (0 1px 2px) just under the bottom edge.
+          shadow: alpha(image.width / 2, image.height - padding * scale + 1),
           inside: alpha((padding + 3) * scale, image.height / 2),
         };
         image.close();

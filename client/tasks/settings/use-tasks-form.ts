@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useSettings } from "@getpaseo/plugin/client";
 import { DEFAULT_TASKS_SETTINGS, TASKS_SETTINGS, type TasksSettings } from "../../../shared/tasks-settings";
-import { useDeviceTasksPreferences } from "../device-preferences";
+import { DEFAULT_SIDEBAR_OVERVIEW, useDeviceTasksPreferences } from "../device-preferences";
 import { DEFAULT_CARD_TITLE_LINES, DEVICE_BOARD_FIELDS, deviceBoardPreferences, sharedTasksSettings, type CardTitleLineCount } from "../device-store";
 import { setTasksEnabled } from "../board/enabled";
 import { DEFAULT_OPEN_TASKS_SHORTCUT } from "../shortcut-model";
@@ -47,9 +47,9 @@ export function resetEnabledNotice(): void {
  * off. The board's store follows the record, so the sidebar entry and the
  * Command Center item come and go with the switch (`contribute.tsx`).
  */
-export function useTasksForm() {
+export function useTasksForm(layout?: { compact?: boolean; platform?: string }) {
   const shared = useSettings(TASKS_SETTINGS);
-  const device = useDeviceTasksPreferences(shared.status === "ready" ? shared.values : null);
+  const device = useDeviceTasksPreferences(shared.status === "ready" ? shared.values : null, layout);
   const openShortcut = device.values ? device.values.openShortcut : DEFAULT_OPEN_TASKS_SHORTCUT;
   const settings = shared.status === "ready" && !device.ready && !device.error ? { ...shared, status: "loading" as const } : shared.status === "ready" && device.settings ? { ...shared, values: device.settings } : shared;
   const [localError, setLocalError] = useState<string | null>(null);
@@ -66,7 +66,10 @@ export function useTasksForm() {
       setLocalError(null);
       setConflict(false);
       const current = device.settings ?? shared.values;
-      const patch = Object.fromEntries(DEVICE_BOARD_FIELDS.filter((key) => next.board[key] !== current.board[key]).map((key) => [key, next.board[key]]));
+      const patch: Record<string, unknown> = Object.fromEntries(
+        DEVICE_BOARD_FIELDS.filter((key) => next.board[key] !== current.board[key]).map((key) => [key, next.board[key]]),
+      );
+      if (next.sidebar.count !== current.sidebar.count) patch.sidebarCount = next.sidebar.count;
       if (Object.keys(patch).length) {
         try { await device.update(patch); }
         catch (error) { setLocalError(error instanceof Error ? error.message : String(error)); return; }
@@ -94,12 +97,21 @@ export function useTasksForm() {
   const restoreDefaults = useCallback(async () => {
     setConflict(false);
     setLocalError(null);
-    // The board fields and title lines reset; the shortcut stays as this device has it now.
-    try { await device.restore({ ...deviceBoardPreferences(DEFAULT_TASKS_SETTINGS.board), openShortcut }, [...DEVICE_BOARD_FIELDS, "titleLines"]); }
+    // The board fields, title lines and sidebar count reset; clearing sidebarCount lets
+    // the device follow the layout default again (hidden on phones, shared default elsewhere).
+    try { await device.restore({ ...deviceBoardPreferences(DEFAULT_TASKS_SETTINGS.board), openShortcut, sidebarCount: null, sidebarOverview: DEFAULT_SIDEBAR_OVERVIEW }, [...DEVICE_BOARD_FIELDS, "titleLines", "sidebarCount", "sidebarOverview"]); }
     catch (error) { setLocalError(error instanceof Error ? error.message : String(error)); return; }
     if (enabled === null) await reset();
-    else await commit({ ...DEFAULT_TASKS_SETTINGS, enabled });
-  }, [reset, commit, enabled, device.restore, openShortcut]);
+    else if (shared.status === "ready" && revision !== null && !saving) {
+      const hostValues = { ...sharedTasksSettings({ ...DEFAULT_TASKS_SETTINGS, enabled }, shared.values), sidebar: DEFAULT_TASKS_SETTINGS.sidebar };
+      if (JSON.stringify(hostValues) !== JSON.stringify(shared.values)) {
+        if (!(await save(hostValues, revision))) {
+          await reload();
+          setConflict(true);
+        }
+      }
+    }
+  }, [reset, enabled, device.restore, openShortcut, shared, revision, saving, save, reload]);
   const restoreCardDefaults = useCallback(async () => {
     if (settings.status !== "ready") return;
     setConflict(false);
@@ -112,13 +124,18 @@ export function useTasksForm() {
     if (settings.status !== "ready") return;
     setConflict(false);
     setLocalError(null);
-    try { await device.restore({ ...deviceBoardPreferences(DEFAULT_TASKS_SETTINGS.board), titleLines: device.titleLines, openShortcut }, DEVICE_BOARD_FIELDS); }
+    try { await device.restore({ ...deviceBoardPreferences(DEFAULT_TASKS_SETTINGS.board, device.values?.sidebarCount ?? null), titleLines: device.titleLines, openShortcut }, DEVICE_BOARD_FIELDS); }
     catch (error) { setLocalError(error instanceof Error ? error.message : String(error)); return; }
     await commit({ ...settings.values, board: DEFAULT_TASKS_SETTINGS.board });
-  }, [commit, device.restore, device.titleLines, openShortcut, settings]);
+  }, [commit, device.restore, device.titleLines, device.values?.sidebarCount, openShortcut, settings]);
   const setOpenShortcut = useCallback(async (openShortcut: string | null) => {
     setLocalError(null);
     try { await device.update({ openShortcut }); }
+    catch (error) { setLocalError(error instanceof Error ? error.message : String(error)); }
+  }, [device.update]);
+  const setSidebarOverview = useCallback(async (sidebarOverview: boolean) => {
+    setLocalError(null);
+    try { await device.update({ sidebarOverview }); }
     catch (error) { setLocalError(error instanceof Error ? error.message : String(error)); }
   }, [device.update]);
   const setTitleLines = useCallback(async (titleLines: CardTitleLineCount) => {
@@ -132,7 +149,7 @@ export function useTasksForm() {
     if (enabled === false) setTurnedOnHere(false);
   }, [enabled]);
 
-  return { settings, openShortcut, shortcutReady: device.ready, setOpenShortcut, titleLines: device.titleLines, setTitleLines, localError: localError ?? device.error, conflict, commit, setEnabled, restoreDefaults, restoreCardDefaults, restoreBoardDefaults, turnedOn: turnedOn && enabled === true };
+  return { settings, sidebarOverview: device.sidebarOverview, setSidebarOverview, openShortcut, shortcutReady: device.ready, setOpenShortcut, titleLines: device.titleLines, setTitleLines, localError: localError ?? device.error, conflict, commit, setEnabled, restoreDefaults, restoreCardDefaults, restoreBoardDefaults, turnedOn: turnedOn && enabled === true };
 }
 
 export type TasksForm = ReturnType<typeof useTasksForm>;

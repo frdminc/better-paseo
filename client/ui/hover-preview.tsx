@@ -6,7 +6,9 @@ import {
 } from "react-native";
 import type { ExtendedThemeTokens } from "../components/theme-tokens";
 import { radiusV2, space, withAlpha } from "../components/theme-tokens";
-import { selectionSurface } from "../components/selection-actions";
+import { ReplyBlockMenu } from "../components/reply-block-menu";
+import { useBlockContextMenu } from "../components/use-block-context-menu";
+import { selectionMenuTarget, selectionSurface } from "../components/selection-actions";
 import { surfaceProps } from "../components/view-props";
 import { bindSelectionScopeElement, selectionScopeDataSet, SelectionTranslationContext } from "../translation/selection";
 import { bindPreviewMaximize, bindPreviewPointer, watchNextPointerMove, watchPointerOutside, dropSelectionIn, openPreviewLayer } from "../web";
@@ -22,7 +24,7 @@ import { previewEdgeResponders, previewEdgeStyle, toolbarResponder, type FrameDr
 import { ProseRedrawContext, ProseSelectionContext } from "./prose-text";
 import { HScroll } from "./h-scroll";
 import { createPreviewViewport, PreviewScrollerContext, PreviewViewportContext, type PreviewScroller } from "./preview-scroller";
-import { TimelineToolbarContext, ToolbarButton, ToolbarIcon, TooltipAlignContext, TooltipSideContext } from "./toolbar-button";
+import { TimelineToolbarContext, ToolbarButton, ToolbarGapContext, ToolbarIcon, TooltipAlignContext, TooltipSideContext } from "./toolbar-button";
 import { Glyph } from "../components/glyph";
 import { RunningDot } from "./running-dot";
 import { bindPreviewTail, DETAILS_FOLLOW, HOVER_FOLLOW, nativePreviewTail, PREVIEW_SETTLE_MS, previewFollowsTail, type PreviewFollowBand } from "./preview-tail";
@@ -32,6 +34,7 @@ import { useDetailsBodyScroll } from "../details/shell/body-handover";
 import { usePreviewEntrance } from "./use-preview-entrance";
 import { BlockPlacementContext, DetailsShellContext, type DetailsShellValue } from "../details/contracts";
 import { detailsApi } from "../details/details-store";
+import { BottomFade } from "../details/chrome/bottom-fade";
 import { DetailsHeader } from "../details/chrome/details-header";
 import { DetailsToolbar, type DetailsWrap } from "../details/chrome/details-toolbar";
 import { BackToLatestPill } from "../details/chrome/back-to-latest";
@@ -83,6 +86,12 @@ export interface PreviewActions {
   openInPanel?(): void;
 }
 export const PreviewActionsContext = createContext<PreviewActions | null>(null);
+/**
+ * In the details chrome, whether the body has scrolled from its top (heard
+ * through `setBodyScrolled`): the toolbar then casts its edge over it. Its
+ * own context, so the flip redraws the bar and not the body.
+ */
+export const DetailsBodyScrolledContext = createContext(false);
 
 /** Keep prose wrapped; optionally leave the wrap control visible and disabled. */
 export function AlwaysWrapPreview({ children, keepControl = false }: { children: ReactNode; keepControl?: boolean }) {
@@ -664,9 +673,9 @@ function measureWidth(node: unknown, done: (width: number) => void) {
 export function HoverPreviewHeader(props: HoverPreviewHeaderProps) {
   const chrome = useContext(PreviewChromeContext);
   const shell = useContext(DetailsShellContext);
-  return <TimelineToolbarContext.Provider value><TooltipSideContext.Provider value="below">
+  return <TimelineToolbarContext.Provider value><ToolbarGapContext.Provider value={space.xs}><TooltipSideContext.Provider value="below">
     {chrome === "details" && shell ? <DetailsPreviewHeader {...props} shell={shell} /> : <HoverPanelHeader {...props} />}
-  </TooltipSideContext.Provider></TimelineToolbarContext.Provider>;
+  </TooltipSideContext.Provider></ToolbarGapContext.Provider></TimelineToolbarContext.Provider>;
 }
 
 interface HoverPreviewHeaderProps {
@@ -679,6 +688,8 @@ interface HoverPreviewHeaderProps {
   iconLabel?: string;
   /** Controls after the line-wrap button, such as a grouped tool's pager. */
   left?: ReactNode;
+  /** The content's translate button: at the right, just after its copy buttons. */
+  translate?: ReactNode;
   center?: ReactNode;
   /**
    * Facts about the content, such as a picture's size: in the hover bar's
@@ -690,10 +701,12 @@ interface HoverPreviewHeaderProps {
   streaming?: boolean;
   /** Give wider question controls their own space before truncating the title. */
   fitControls?: boolean;
+  /** The details toolbar's text size controls; off for content they do not size. */
+  textSize?: boolean;
   children?: ReactNode;
 }
 
-function HoverPanelHeader({ tokens, icon, iconLabel, left, center: centerProp, meta, streaming = false, fitControls = false, children }: HoverPreviewHeaderProps) {
+function HoverPanelHeader({ tokens, icon, iconLabel, left, translate, center: centerProp, meta, streaming = false, fitControls = false, children }: HoverPreviewHeaderProps) {
   const center = centerProp ?? meta;
   const actions = useContext(PreviewActionsContext);
   const toolbarDrag = useContext(PreviewDragContext);
@@ -770,10 +783,11 @@ function HoverPanelHeader({ tokens, icon, iconLabel, left, center: centerProp, m
             ) : null)}
           </View>
         ) : null}
-        <View style={[styles.toolbarEnd, fitControls && styles.toolbarControls]}>
+        <View testID="hover-preview-end" style={[styles.toolbarEnd, fitControls && styles.toolbarControls]}>
           {/* The group ends at the panel's right edge: names open leftwards. */}
           <TooltipAlignContext.Provider value="end">
             {toolbar}
+            {translate}
             {panelButton}
             {windowButton}
             {closeButton}
@@ -789,13 +803,14 @@ function HoverPanelHeader({ tokens, icon, iconLabel, left, center: centerProp, m
  * The details panel's header and toolbar from the hover bar's props: the
  * block names itself in the header (title, icon and subtitle from the shell's
  * entry, the content's own as a fallback); the toolbar keeps wrap and `left`,
- * then the copies and full screen. What the bar drew under itself stays under
+ * then the copies, the translate button and full screen. What the bar drew under itself stays under
  * the toolbar.
  */
-function DetailsPreviewHeader({ tokens, icon, iconLabel, left, center, meta, streaming = false, children, shell, detailsInset }: HoverPreviewHeaderProps & {
+function DetailsPreviewHeader({ tokens, icon, iconLabel, left, translate, center, meta, streaming = false, textSize = true, children, shell, detailsInset }: HoverPreviewHeaderProps & {
   shell: DetailsShellValue;
 }) {
   const actions = useContext(PreviewActionsContext);
+  const scrolled = useContext(DetailsBodyScrolledContext);
   const [toolbar, ...rest] = React.Children.toArray(children);
   // A picture's size, which the hover bar draws in its middle, joins the subtitle.
   const facts = meta ?? (icon === "Image" ? center : undefined);
@@ -803,7 +818,7 @@ function DetailsPreviewHeader({ tokens, icon, iconLabel, left, center, meta, str
     <View testID="details-chrome" style={[styles.detailsChrome, { backgroundColor: tokens.surface0 }]}>
       <DetailsHeader shell={shell} tokens={tokens} icon={icon} titleText={iconLabel}
         title={facts === center ? undefined : center} meta={facts} streaming={streaming} horizontalInset={detailsInset} />
-      <DetailsToolbar shell={shell} tokens={tokens} wrap={detailsWrap(actions, shell.entry.kind)} left={left} horizontalInset={detailsInset}>
+      <DetailsToolbar shell={shell} tokens={tokens} wrap={detailsWrap(actions, shell.entry.kind)} left={left} translate={translate} horizontalInset={detailsInset} shadow={scrolled} textSize={textSize}>
         {toolbar}
       </DetailsToolbar>
       {rest}
@@ -838,8 +853,12 @@ function detailsWrap(actions: PreviewActions | null, kind: DetailsShellValue["en
  * scrolled down from its top, so a bar above it can cast an edge over the
  * content it now covers.
  */
-export function HoverPreviewBody({ children, streaming = false, follow, fullBleed = false, rightInset, stickySteps = false, onScrolledChange, scrollToTopRef }: {
+export function HoverPreviewBody({ children, streaming = false, follow, fullBleed = false, fillContent = false, filePreview = false, rightInset, stickySteps = false, onScrolledChange, scrollToTopRef }: {
   children: ReactNode;
+  /** The content takes the body's whole height (an embedded page that scrolls itself), not its own. */
+  fillContent?: boolean;
+  /** File text scrolls its top padding away. A rendered page owns that padding itself. */
+  filePreview?: boolean;
   streaming?: boolean;
   follow?: PreviewFollowBand;
   fullBleed?: boolean;
@@ -868,13 +887,13 @@ export function HoverPreviewBody({ children, streaming = false, follow, fullBlee
   // scrolls the body up itself. Scrolled down, it is a scroller like any other.
   const shell = useContext(DetailsShellContext);
   const pulls = Boolean(report) && Platform.OS !== "web" && shell !== null && shell.form !== "side";
-  // The phone drawer's pinch sets its text size.
-  const zoom = report && Platform.OS !== "web" ? shell?.zoom : undefined;
+  // Embedded pages own their pinch inside the frame.
+  const zoom = !fillContent && report && Platform.OS !== "web" ? shell?.zoom : undefined;
   const pinch = usePinchZoom(zoom, report ? scroller.value : null);
   const [bodyTop, setBodyTop] = useState(true);
   const bodyTopRef = useRef(true);
   // Told only when it flips: the latest listener, read at the scroll.
-  const onBodyScrolled = details ? onScrolledChange : actions?.setBodyScrolled;
+  const onBodyScrolled = details ? onScrolledChange ?? actions?.setBodyScrolled : actions?.setBodyScrolled;
   const scrolledListener = useRef(onBodyScrolled);
   scrolledListener.current = onBodyScrolled;
   const scrolledRef = useRef<boolean | undefined>(undefined);
@@ -887,7 +906,7 @@ export function HoverPreviewBody({ children, streaming = false, follow, fullBlee
   // iOS text sets its size only as it draws, so a new zoom mounts the content
   // again: text kept the old size's frame, and a command band cut its last line.
   const textZoom = useContext(TextZoomContext);
-  const redrawKey = Platform.OS === "ios" && typeof textZoom === "number" ? textZoom : undefined;
+  const redrawKey = Platform.OS === "ios" ? (typeof textZoom === "number" ? textZoom : textZoom.scale) : undefined;
   // An opened work step pins its row to the body's top (`sticky-step.tsx`).
   const [nativeSticky] = useState(() => createNativeStickySource({
     content: () => (scroller.ref.current as unknown as { getInnerViewRef?(): unknown } | null)?.getInnerViewRef?.() ?? null,
@@ -953,10 +972,32 @@ export function HoverPreviewBody({ children, streaming = false, follow, fullBlee
       bindSelectionScopeElement(node, null);
     };
   }, [selectionScope]);
+  const [moreBelow, setMoreBelow] = useState(false);
   const [webSticky] = useState(() => createWebStickySource(() => webBody.current as unknown as HTMLElement | null));
   useEffect(() => (details && Platform.OS === "web" ? webSticky.bind() : undefined), [details, webSticky]);
   useEffect(() => (details && Platform.OS === "web" ? webSticky.subscribe(() => noteOffset(webSticky.offset())) : undefined),
     [details, webSticky, noteOffset]);
+  useLayoutEffect(() => {
+    if (!details || !shell || shell.form === "side" || fillContent) return;
+    if (Platform.OS !== "web") {
+      const update = () => {
+        const { offset, content, viewport } = scroller.metrics.current;
+        setMoreBelow(viewport > 0 && content - viewport - offset > 1);
+      };
+      update();
+      return scroller.viewport.subscribe(update);
+    }
+    const node = webBody.current as unknown as HTMLElement | null;
+    if (!node) return;
+    const update = () => setMoreBelow(node.scrollHeight - node.clientHeight - node.scrollTop > 1);
+    const Observer = node.ownerDocument?.defaultView?.ResizeObserver;
+    const observer = Observer ? new Observer(update) : null;
+    observer?.observe(node);
+    if (node.firstElementChild) observer?.observe(node.firstElementChild);
+    update();
+    const unsubscribe = webSticky.subscribe(update);
+    return () => { unsubscribe(); observer?.disconnect(); };
+  }, [details, shell?.form, fillContent, webSticky, scroller.metrics, scroller.viewport, children]);
   const tail = useStreamingTail(streaming, webBody, band, behind.onChange);
   useWebScrollMemory(webBody, memoryKey, remembered, streaming, tail.pinned, !details && onBodyScrolled ? noteOffset : undefined);
   // Lines keep their length; the body scrolls sideways, with a track under it
@@ -967,7 +1008,7 @@ export function HoverPreviewBody({ children, streaming = false, follow, fullBlee
   // One column in either wrap, so turning it does not mount the steps again.
   const content = details && stickySteps && wrap && Platform.OS === "web" ? (
     <View style={wrap.on ? styles.stepsColumn : styles.stepsUnwrapped}>{children}</View>
-  ) : wrap && !wrap.on ? (
+  ) : wrap && !wrap.on && !fillContent ? (
     <HScroll tokens={wrap.tokens} trackStyle={previewTrack()} contentContainerStyle={styles.unwrappedScroll}
       trackOnScroll scrollEnabled={!scroller.held}>
       <View style={[styles.unwrapped, Platform.OS !== "web" && styles.unwrappedNative]}>{children}</View>
@@ -981,14 +1022,17 @@ export function HoverPreviewBody({ children, streaming = false, follow, fullBlee
     }} />
   ) : null;
   if (details) {
-    const horizontalInset = fullBleed ? styles.fullBleed : shell?.form === "drawer" ? styles.drawerInset : undefined;
+    // Text sits 16 in on every form: on the drawer's content line, and in the
+    // side and floating panels as in the Tasks details sidebar.
+    const horizontalInset = fullBleed ? styles.fullBleed : shell?.form === "drawer" ? styles.drawerInset : styles.panelInset;
+    const fileInset = filePreview ? { paddingTop: fillContent ? 0 : space.sm } : null;
     const rightPadding = rightInset === undefined ? undefined : { paddingRight: rightInset };
     // The drawer's and the floating panel's pull, on the body alone.
     const pan = shell && shell.form !== "side" ? report?.panHandlers() : undefined;
     return (
       <View testID="details-body" ref={pinch.body} collapsable={false} {...pan} {...pinch.handlers} style={styles.detailsBody}>
         {Platform.OS !== "web" ? (
-          <Animated.ScrollView ref={scroller.ref} testID="hover-preview-body" style={[styles.pressBody, styles.pressBodyFill]} contentContainerStyle={[styles.pressBodyContent, horizontalInset, rightPadding]}
+          <Animated.ScrollView ref={scroller.ref} testID="hover-preview-body" style={[styles.pressBody, styles.pressBodyFill]} contentContainerStyle={[styles.pressBodyContent, horizontalInset, fileInset, rightPadding, fillContent && styles.fillContent]}
             scrollEnabled={!scroller.held && !(pulls && bodyTop)} scrollEventThrottle={16} {...detailsScroll} onScroll={detailsOnScroll}
             bounces={!(pulls && bodyTop)} disableScrollViewPanResponder={pulls && bodyTop}>
             <PreviewScrollerContext.Provider value={scroller.value}>
@@ -1005,10 +1049,12 @@ export function HoverPreviewBody({ children, streaming = false, follow, fullBlee
             </PreviewScrollerContext.Provider>
           </Animated.ScrollView>
         ) : (
-          <View ref={scopeData ? bindWebBody : webBody} {...(scopeData ? surfaceProps(selectionSurface, { dataSet: scopeData } as never) : {})} testID="hover-preview-body" style={[styles.body, styles.bodyFill, styles.detailsScroll, shell?.form === "side" && styles.sideScroll, horizontalInset, rightPadding]}>
+          <View ref={scopeData ? bindWebBody : webBody} {...(scopeData ? surfaceProps(selectionSurface, { dataSet: scopeData } as never) : {})} testID="hover-preview-body" style={[styles.body, styles.bodyFill, styles.detailsScroll, filePreview ? styles.sideScroll : shell?.form === "side" && (fullBleed ? styles.sideScroll : styles.sideScrollInset), fileInset, horizontalInset, rightPadding]}>
             <DetailsStickySourceContext.Provider value={webSticky}>{content}</DetailsStickySourceContext.Provider>
+            {wrap && <DetailsSelectionMenu key={memoryKey} body={webBody} tokens={wrap.tokens} />}
           </View>
         )}
+        {!fillContent && moreBelow && <BottomFade />}
         {pill}
         {zoom && pinch.badge !== null && wrap ? (
           <ZoomBadge size={pinch.badge} tokens={wrap.tokens}
@@ -1022,7 +1068,7 @@ export function HoverPreviewBody({ children, streaming = false, follow, fullBlee
     // The panel's height is capped; the body scrolls inside it. Its text takes
     // a long press as the start of a selection, with a cursor and handles.
     return (
-      <ScrollView ref={scroller.ref} testID="hover-preview-body" style={[styles.pressBody, fill && styles.pressBodyFill]} contentContainerStyle={styles.pressBodyContent}
+      <ScrollView ref={scroller.ref} testID="hover-preview-body" style={[styles.pressBody, fill && styles.pressBodyFill]} contentContainerStyle={[styles.pressBodyContent, fillContent && styles.fillContent]}
         scrollEnabled={!scroller.held} scrollEventThrottle={16} {...scroller.props}>
         <PreviewScrollerContext.Provider value={scroller.value}>
           <PreviewViewportContext.Provider value={scroller.viewport}>
@@ -1037,6 +1083,16 @@ export function HoverPreviewBody({ children, streaming = false, follow, fullBlee
       {content}
     </View>
   );
+}
+
+function DetailsSelectionMenu({ body, tokens }: { body: React.RefObject<View | null>; tokens: ExtendedThemeTokens }) {
+  const [menu, close] = useBlockContextMenu(body, (point) => {
+    const element = body.current as unknown as HTMLElement | null;
+    return element && selectionMenuTarget(point, { body: element, tokens });
+  });
+  if (!menu) return null;
+  return <ReplyBlockMenu point={menu.point} selection={menu.data} plainText="" markdown="" codexDirectives={false}
+    translation={null} element={null} tokens={tokens} onClose={close} />;
 }
 
 /**
@@ -1297,7 +1353,7 @@ function usePreviewScroller(
   const resume = useCallback(() => {
     tail.resume(state.current.viewport, state.current.content, still.current);
   }, [tail]);
-  return { ref, held, value, props, resume, viewport };
+  return { ref, held, value, props, resume, viewport, metrics: state };
 }
 
 const styles = StyleSheet.create({
@@ -1346,10 +1402,15 @@ const styles = StyleSheet.create({
   detailsBody: { flexGrow: 1, flexShrink: 1, minHeight: 0, position: "relative" },
   detailsScroll: { flexGrow: 1, flexShrink: 1, minHeight: 0, marginTop: PREVIEW_HEADER.bodyInset },
   sideScroll: { marginTop: 0 },
+  // Text starts a little below the toolbar, and that room scrolls away under its edge.
+  sideScrollInset: { marginTop: 0, paddingTop: space.sm },
   pressBodyFill: { flexGrow: 1, minHeight: 0 },
   pressBodyContent: { padding: space.md, gap: space.sm },
+  // A scroller's content keeps its own height; this lets a flex child reach the scroller's foot.
+  fillContent: { flexGrow: 1 },
   fullBleed: { paddingHorizontal: 0 },
   drawerInset: { paddingHorizontal: SHEET_EDGE },
+  panelInset: { paddingHorizontal: space.lg },
   unwrappedScroll: { flexGrow: 1 },
   unwrapped: { flexGrow: 1, gap: space.sm },
   stepsColumn: { gap: space.sm },

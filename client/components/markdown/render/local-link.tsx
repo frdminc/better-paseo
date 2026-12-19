@@ -1,9 +1,9 @@
 import React, { useContext, type ReactNode } from "react";
 import { Platform, type TextStyle } from "react-native";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc } from "../../../debug/use-rpc";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { isHtmlPath, revealPathRpc } from "../../../../shared/file-rpc";
-import { fileOpenError } from "../../../i18n/file-open-error";
+import { copyOpenerFallback, fileOpenError } from "../../../i18n/file-open-error";
 import { ProseSpan } from "../../../ui/prose-text";
 import { resolveLocalLink } from "./local-path";
 import { PathContext } from "../../../ui/path-text";
@@ -12,40 +12,48 @@ import { useInputCapabilities } from "../../../ui/use-input-capabilities";
 import type { RenderContext } from "./context";
 import { dashKey, ensureLinkHoverStyle, linkHoverProps, linkLabelProps } from "./link-hover";
 import { useFilePreview } from "../../../details/file-preview";
-import { LINK_HREF_ATTRIBUTE, LINK_PANE_ATTRIBUTE } from "../../link-card";
-import { fileLinkCardTarget } from "../../link-card-model";
+import { hostHtmlFrame } from "../../../details/host-frames";
+import { fileLinkCardData } from "../../link-card-model";
 
 /**
- * Desktop HTML links open in the daemon host’s default browser. Other text opens in the
- * details panel (`details/file-preview.tsx`), on a phone as well. Anything
- * else behaves as a path does everywhere else (plan §3.9): a pointer opens or
- * reveals the path on the host, and touch copies the absolute path, because
- * opening would show a window on the daemon's machine rather than the phone
- * in hand.
+ * Local links open inside Paseo when previewable (workspace files in Paseo's
+ * beside pane, other text/HTML/SVG/PDF files in the details panel, on a phone
+ * as well). Desktop HTML links fall back to the daemon host's default browser
+ * only when in-app preview is unavailable. Anything else behaves as a path does
+ * everywhere else (plan §3.9): a pointer opens or reveals the path on the host,
+ * and touch copies the displayed label.
  */
 export function LocalLink({
   path,
+  label = path,
   context,
   children,
   spacing,
+  markdownLink,
 }: {
   path: string;
+  label?: string;
   context: RenderContext;
   children: ReactNode;
   spacing?: TextStyle;
+  markdownLink?: boolean;
 }) {
   const pathContext = useContext(PathContext);
   const capabilities = useInputCapabilities();
   const { copy } = useCopy();
   const absolutePath = resolveLocalLink(path, pathContext.cwd);
-  const reveal = context.onRevealPath ?? pathContext.reveal;
-  const preview = useFilePreview(context);
-  const copies = (capabilities.touch && !capabilities.hover) || !reveal;
+  // Another machine's path: nothing opens, previews or reveals it here; the link copies it.
+  const foreign = pathContext.foreign === true;
+  const reveal = foreign ? undefined : context.onRevealPath ?? pathContext.reveal;
+  const preview = useFilePreview(context, absolutePath);
+  const touchFirst = capabilities.touch && !capabilities.hover;
   const web = Platform.OS === "web";
   const openPath = useRpc(revealPathRpc);
   const toast = useToast();
-  const browser = web && capabilities.hover && isHtmlPath(absolutePath);
-  const target = web && context.links ? fileLinkCardTarget(absolutePath, pathContext.home) : null;
+  const html = isHtmlPath(absolutePath);
+  const htmlLink = !foreign && web && capabilities.hover && html;
+  // On older Paseo hosts without HtmlFrame, desktop HTML links keep opening in the default browser.
+  const preferBrowser = htmlLink && hostHtmlFrame() === null;
   if (web) ensureLinkHoverStyle(context.tokens.link);
   // `onPress` on a Text, as for a web link: a View mid sentence would break
   // the line box.
@@ -54,27 +62,34 @@ export function LocalLink({
       selectable
       accessibilityRole="link"
       accessibilityLabel={absolutePath}
-      accessibilityHint={browser ? "Opens in the default browser" : copies ? "Copies the path" : "Opens or reveals the path"}
+      accessibilityHint={!preferBrowser && preview ? "Opens in Paseo" : htmlLink ? "Opens in the default browser" : touchFirst ? "Copies the link text" : !reveal ? "Copies the path" : "Opens or reveals the path"}
       onPress={() => {
-        if (browser) {
+        const copyLabel = () => void copy(label, { feedback: "toast" });
+        const openInBrowser = () => {
           void openPath({ path: absolutePath, cwd: pathContext.cwd ?? "", browser: true })
-            .then((result) => { if (result.error) toast.error(fileOpenError(result)); })
+            .then((result) => {
+              if (result.errorKind === "missing") return copyLabel();
+              if (result.error && !copyOpenerFallback(result, pathContext.cwd ?? "", absolutePath, toast)) toast.error(fileOpenError(result));
+            })
             .catch((error: unknown) => toast.error(String(error)));
+        };
+        // Text, HTML, SVG, and PDF files open in Paseo; large/unreadable desktop HTML falls back to the default browser.
+        if (!preferBrowser && preview?.(absolutePath, copyLabel, htmlLink ? openInBrowser : undefined)) return;
+        if (htmlLink) {
+          openInBrowser();
           return;
         }
-        // A text file opens in the details panel, on a phone as well.
-        if (preview?.(absolutePath)) return;
-        if (copies) void copy(absolutePath, { feedback: "toast", label: "Copy path" });
-        else reveal(absolutePath);
+        // Another machine's path: the path is what a press copies, as where nothing opens it.
+        if (foreign) return void copy(absolutePath, { feedback: "toast", label: "Copy path" });
+        if (touchFirst) return copyLabel();
+        if (!reveal) void copy(absolutePath, { feedback: "toast", label: "Copy path" });
+        else reveal(absolutePath, copyLabel);
       }}
       {...(web ? { dataSet: {
         ...linkHoverProps.dataSet,
+        ...(markdownLink && html && { bchtmllink: "" }),
         bcdash: dashKey(context.tokens.link),
-        ...(target && context.links ? {
-          bcfilehome: pathContext.home,
-          [LINK_HREF_ATTRIBUTE.slice("data-".length)]: target,
-          [LINK_PANE_ATTRIBUTE.slice("data-".length)]: context.links.pane,
-        } : null),
+        ...(context.links && !foreign && fileLinkCardData(absolutePath, pathContext.home, context.links.pane)),
       } } : null)}
       style={spacing ? [context.styles.link, spacing] : context.styles.link}
     >

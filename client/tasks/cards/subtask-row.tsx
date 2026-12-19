@@ -34,6 +34,7 @@ export interface SubtaskRowProps extends TimeSource {
   language: TasksLanguage;
   /** Touch targets grow; structure, typography and metadata stay the same. */
   touch: boolean;
+  minHeight?: number;
   backdrop: string;
   muted?: boolean;
   animated?: boolean;
@@ -53,6 +54,17 @@ export interface SubtaskRowProps extends TimeSource {
   unifiedUndo?: boolean;
 }
 
+const META_GAP = 2;
+const rowPadding = (touch: boolean) => touch ? 10 : 7;
+const rowTarget = (touch: boolean, scale: number) => taskControlHeight(touch ? 44 : 32, scale);
+
+// Reserve both lines even for sparse rows so the viewport holds the same count at any scroll offset.
+export function scrollingSubtaskHeight(touch: boolean, scale: number, fontScale: number): number {
+  const line = Math.round(HOST_LINE.smRead * scale);
+  const twoLines = 2 * Math.ceil(line * Math.max(1, fontScale)) + META_GAP;
+  return Math.max(rowTarget(touch, scale), twoLines + 2 * rowPadding(touch));
+}
+
 export function SubtaskRow(props: SubtaskRowProps) {
   const { child, tokens, touch } = props;
   const scale = useTasksFontScale();
@@ -66,8 +78,9 @@ export function SubtaskRow(props: SubtaskRowProps) {
   const fill = hoverFill(props.backdrop, tokens.foreground, hovered && !!props.onPress, pressed && !!props.onPress);
   const line = Math.round(HOST_LINE.smRead * scale);
   const target = touch ? 32 : 22;
-  const titleUpdate = useTitleUpdateState(props.titleUpdates, child.id);
-  const undoVisible = useTitleUndoState(props.titleUpdates, child.id)?.ready === true;
+  const subtaskTitleUpdates = child.kind === "provider" ? undefined : props.titleUpdates;
+  const titleUpdate = useTitleUpdateState(subtaskTitleUpdates, child.id);
+  const undoVisible = useTitleUndoState(subtaskTitleUpdates, child.id)?.ready === true;
   const [undoSlot, setUndoSlot] = useState(undoVisible);
   useEffect(() => {
     if (undoVisible) {
@@ -82,8 +95,8 @@ export function SubtaskRow(props: SubtaskRowProps) {
   const shownTitle = useRevealedTitle(streamedTitle || (titleUpdate.state === "done" ? titleUpdate.title : child.title), Boolean(streamedTitle) || titleUpdate.state === "done", props.animated !== false);
   const updatingTitle = titleUpdate.state === "running" || titleUpdate.state === "done" && shownTitle !== titleUpdate.title;
   useEffect(() => {
-    if (titleUpdate.state === "done" && shownTitle === titleUpdate.title) props.titleUpdates?.showUndo(child.id);
-  }, [titleUpdate, shownTitle, child.id, props.titleUpdates]);
+    if (titleUpdate.state === "done" && shownTitle === titleUpdate.title) subtaskTitleUpdates?.showUndo(child.id);
+  }, [titleUpdate, shownTitle, child.id, subtaskTitleUpdates]);
   const { prefix: tag, rest } = titlePrefix(shownTitle);
   return (
     <Pressable
@@ -101,8 +114,8 @@ export function SubtaskRow(props: SubtaskRowProps) {
       {...(web ? null : hoverProps)}
       testID={`${prefix}-${child.id}`}
       style={{
-        minHeight: taskControlHeight(touch ? 44 : 32, scale),
-        paddingVertical: touch ? 10 : 7,
+        minHeight: props.minHeight ?? rowTarget(touch, scale),
+        paddingVertical: rowPadding(touch),
         marginHorizontal: -6,
         paddingHorizontal: 6,
         borderRadius: 6,
@@ -115,7 +128,7 @@ export function SubtaskRow(props: SubtaskRowProps) {
       <View style={{ width: 18, height: line, flexShrink: 0, alignItems: "center", justifyContent: "center" }} testID={`${prefix}-status-${child.id}`} {...hintProps(props.statusHint)}>
         <ChildMark child={child} tokens={tokens} theme={props.theme} backdrop={fill} animated={props.animated} />
       </View>
-      <View style={{ flex: 1, minWidth: 0, gap: 2 }} testID={`${prefix}-content-${child.id}`}>
+      <View style={{ flex: 1, minWidth: 0, gap: META_GAP }} testID={`${prefix}-content-${child.id}`}>
         <View testID={`${prefix}-title-row-${child.id}`} style={{ flexDirection: "row", alignItems: "center", gap: child.kind === "provider" ? 6 : 0, marginRight: props.onOpen ? target + 8 : undefined }}>
         {child.kind === "provider" ? <SubagentLabel language={props.language} tokens={tokens} testID={`${prefix}-session-label-${child.id}`} /> : null}
         {updatingTitle ? <View style={{ flex: 1, minWidth: 0 }} testID={`${prefix}-title-${child.id}`}><TitleLoading title={shownTitle} titleLines={1} mutedColor={tokens.foregroundMuted} highlightColor={tokens.isDark ? tokens.foreground : mix(fill, tokens.foregroundMuted, 0.45)} animated={props.animated} accessibilityLabel={cardStrings(props.language).autoTitlePending} style={{ fontSize: F.sm, lineHeight: HOST_LINE.smRead }} /></View> : <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, fontSize: F.sm, lineHeight: HOST_LINE.smRead, color: props.muted ? tokens.foregroundMuted : tokens.foreground }} testID={`${prefix}-title-${child.id}`}>
@@ -151,7 +164,7 @@ export function SubtaskRow(props: SubtaskRowProps) {
         ) : null}
         {(undoVisible || undoSlot) ? (
           <View pointerEvents="box-none" style={{ position: "absolute", right: props.onOpen ? target + 4 : 0, top: (line - taskControlHeight(touch ? 44 : 30, scale)) / 2 }}>
-            <TitleUndo agentId={child.id} control={props.titleUpdates} tokens={tokens} language={props.language} touch={touch} fadeColor={fill} fadeHeight={line} unifiedHover={props.unifiedUndo} />
+            <TitleUndo agentId={child.id} control={subtaskTitleUpdates} tokens={tokens} language={props.language} touch={touch} fadeColor={fill} fadeHeight={line} unifiedHover={props.unifiedUndo} />
           </View>
         ) : null}
       </View>

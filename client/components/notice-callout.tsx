@@ -1,4 +1,5 @@
 import React, { useCallback, useContext, useMemo, useRef, useState } from "react";
+import { timelineCardSurface } from "../ui/timeline-card";
 import { useTimelineActionVisibility } from "../ui/timeline-actions";
 import { useHostLanguageVersion } from "../i18n/host-language";
 import { backgroundJobStatus, toolbarLabel } from "../i18n/toolbar-strings";
@@ -11,7 +12,7 @@ import { renderTerminalOutput } from "./syntax-highlight";
 import { selectableSurface, unselectable } from "./selection";
 import { selectionCodeText, selectionMenuTarget, selectionSurface } from "./selection-actions";
 import { surfaceProps } from "./view-props";
-import { DISCLOSURE_HEADER } from "../ui/disclosure-header";
+import { DISCLOSURE_HEADER, RowActionFade } from "../ui/disclosure-header";
 import { useContainerButton } from "../ui/container-button";
 import { FadeIn } from "../ui/fade-in";
 import { useHover } from "../ui/use-hover";
@@ -22,6 +23,9 @@ import { selectionColorProps } from "./text-selection";
 import { ReplyBlockMenu } from "./reply-block-menu";
 import { useBlockContextMenu } from "./use-block-context-menu";
 import {
+  inlineTranslationLoading,
+  inlineTranslationPending,
+  inlineTranslationText,
   InlineTranslation,
   InlineTranslateButtonWithTokens,
   InlineTranslationNoticeWithTokens,
@@ -31,11 +35,11 @@ import {
   SelectionTranslationContext,
   bindSelectionScopeElement,
   selectionScopeDataSet,
-  selectionViewLoading,
 } from "../translation/selection";
 import { useTranslationSettingsState } from "../translation/settings-store";
 import { SelectionTranslationScope } from "../translation/ui";
 interface NoticeCalloutProps {
+  timelineCard?: boolean;
   data: NoticeCalloutData;
   tokens: ExtendedThemeTokens;
   /** When the notice arrived; drawn at the end of the row. */
@@ -112,14 +116,16 @@ export function NoticeCallout(props: NoticeCalloutProps): React.ReactElement {
 function NoticeCalloutContent({
   data,
   tokens,
+  timelineCard = false,
   at,
   compact = false,
   message,
   inline,
 }: NoticeCalloutProps & { message: string; inline?: InlineTranslationState }): React.ReactElement {
   const look = levelLook(data, tokens);
-  const translated = inline?.active && inline.view?.status === "done" ? inline.view.result.translation.trim() : null;
-  const loading = Boolean(inline?.active && selectionViewLoading(inline.view));
+  const translated = inlineTranslationText(inline)?.trim() || null;
+  const loading = inlineTranslationLoading(inline);
+  const pending = inlineTranslationPending(inline);
   const shown = translated ?? message;
   const { language } = useEnhancerPreferences();
   useHostLanguageVersion();
@@ -132,15 +138,22 @@ function NoticeCalloutContent({
   const levelLabel = job ? toolbarLabel(look.label, language) : look.label;
   const asData = Boolean(command) || message.includes("\n") || message.length > INLINE_LIMIT || TECHNICAL.test(message);
   const [open, setOpen] = useState(false);
+  const showJobSummary = job && command && !translated;
+  const wrapMessage = open && !showJobSummary && (!asData || Boolean(command));
   const rootRef = useRef<View | null>(null);
   const rowRef = useRef<View | null>(null);
   const button = useContainerButton(true, rowRef);
   const capabilities = useInputCapabilities(compact);
   const { hovered, hoverProps } = useHover();
+  const rowHover = useHover(rowRef);
   const settings = useTranslationSettingsState();
   const translateEnabled = Boolean(inline) && (settings.status !== "ready" || settings.values.enabled);
-  const gutter = translateEnabled ? NOTICE_TRANSLATE_GUTTER : 0;
-  const { visible: showTranslateSlot, focusProps } = useTimelineActionVisibility(hovered || capabilities.touch || Boolean(inline?.active));
+  const gutter = !timelineCard && translateEnabled ? NOTICE_TRANSLATE_GUTTER : 0;
+  // A card's translate button floats over the row's end only while it is
+  // revealed by hover; on touch it stays up, so the row keeps room for it
+  // rather than covering the time (as `DisclosureHeader` does for its actions).
+  const keepRoom = timelineCard && translateEnabled && capabilities.touch;
+  const { visible: showTranslateSlot, focusProps } = useTimelineActionVisibility(hovered || capabilities.touch || loading);
   const height = compact ? tokens.typography.block.rowHeight.compact : tokens.typography.block.rowHeight.desktop;
   const block = tokens.typography.block;
   const slotTop = Math.round((height - NOTICE_TRANSLATE_GUTTER) / 2);
@@ -182,8 +195,9 @@ function NoticeCalloutContent({
           alignItems: "center",
           gap: DISCLOSURE_HEADER.gap,
           paddingLeft: DISCLOSURE_HEADER.paddingX,
-          paddingRight: DISCLOSURE_HEADER.paddingX + gutter,
-          marginHorizontal: -DISCLOSURE_HEADER.bleed,
+          paddingRight: keepRoom ? NOTICE_TRANSLATE_GUTTER : DISCLOSURE_HEADER.paddingX,
+          marginHorizontal: timelineCard ? 0 : -DISCLOSURE_HEADER.bleed,
+          marginRight: timelineCard ? gutter : gutter - DISCLOSURE_HEADER.bleed,
           borderRadius: radiusV2.block,
           ...selectableSurface,
         },
@@ -191,8 +205,8 @@ function NoticeCalloutContent({
         ruled: {
           borderLeftWidth: 2,
           paddingLeft: DISCLOSURE_HEADER.paddingX - 2,
-          borderTopLeftRadius: 0,
-          borderBottomLeftRadius: 0,
+          borderTopLeftRadius: timelineCard ? radiusV2.block : 0,
+          borderBottomLeftRadius: timelineCard ? radiusV2.block : 0,
         },
         slot: {
           width: DISCLOSURE_HEADER.iconSlot,
@@ -201,6 +215,16 @@ function NoticeCalloutContent({
           alignItems: "center",
           justifyContent: "center",
         },
+        firstRow: {
+          alignSelf: "flex-start",
+          height,
+        },
+        trailing: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: DISCLOSURE_HEADER.gap,
+          flexShrink: 0,
+        },
         message: {
           flex: 1,
           minWidth: 0,
@@ -208,7 +232,7 @@ function NoticeCalloutContent({
           fontSize: block.label.size,
           lineHeight: block.label.lineHeight,
           color: tokens.foreground,
-          paddingVertical: open ? space.xs : 0,
+          paddingVertical: wrapMessage ? (height - block.label.lineHeight) / 2 : open ? space.xs : 0,
         },
         jobLabel: {
           fontFamily: tokens.fontUi,
@@ -250,13 +274,13 @@ function NoticeCalloutContent({
           marginLeft: DISCLOSURE_HEADER.textColumn - 6,
         },
         dataBlock: {
-          marginLeft: DISCLOSURE_HEADER.textColumn,
+          marginLeft: timelineCard ? 0 : DISCLOSURE_HEADER.textColumn,
           marginRight: gutter,
           marginBottom: space.xs,
           paddingVertical: space.sm,
           paddingHorizontal: space.md,
           borderRadius: radiusV2.block,
-          backgroundColor: tokens.v2.surfaceCode,
+          backgroundColor: timelineCard ? undefined : tokens.v2.surfaceCode,
         },
         dataText: {
           fontFamily: tokens.fontMono,
@@ -271,11 +295,12 @@ function NoticeCalloutContent({
           color: tokens.foreground,
         },
       }),
-    [tokens, height, open, gutter],
+    [tokens, height, open, wrapMessage, gutter, timelineCard, keepRoom],
   );
 
   const rootDataProps = scopeData ? surfaceProps(selectionSurface, { dataSet: scopeData } as never) : selectionSurface;
 
+  const rowHighlighted = (rowHover.hovered || (timelineCard && hovered)) && menuTarget !== "block";
   const content = (
     <>
       {menuTarget === "block" ? (
@@ -284,12 +309,12 @@ function NoticeCalloutContent({
           testID="notice-block-menu-highlight"
           style={{
             position: "absolute",
-            left: -DISCLOSURE_HEADER.bleed,
-            right: gutter - DISCLOSURE_HEADER.bleed,
+            left: timelineCard ? 0 : -DISCLOSURE_HEADER.bleed,
+            right: timelineCard ? gutter : gutter - DISCLOSURE_HEADER.bleed,
             top: -BLOCK_MENU_HIGHLIGHT_OUTSET,
             bottom: -BLOCK_MENU_HIGHLIGHT_OUTSET,
             borderRadius: radiusV2.block,
-            backgroundColor: tokens.textSelection,
+            backgroundColor: tokens.blockSelection,
           }}
         />
       ) : null}
@@ -300,33 +325,38 @@ function NoticeCalloutContent({
         accessibilityState={{ expanded: open }}
         aria-expanded={open}
         onPress={() => setOpen((value) => !value)}
+        {...(web ? {} : rowHover.hoverProps)}
         style={({ pressed }) => [
           styles.row,
           look.rule ? [styles.ruled, { borderLeftColor: look.rule }] : null,
-          hovered && menuTarget !== "block" && { backgroundColor: tokens.row.hover },
+          rowHighlighted && { backgroundColor: tokens.row.hover },
           pressed && { backgroundColor: tokens.v2.surface2 },
         ]}
       >
-        <View style={styles.slot}>
+        <View style={[styles.slot, wrapMessage && styles.firstRow]}>
           <Icon name={look.icon} size={DISCLOSURE_HEADER.icon} color={look.mark} />
         </View>
-        {job && command && !translated ? (
+        {showJobSummary ? (
           <>
-            <Text numberOfLines={1} style={[styles.jobLabel, loading && { opacity: 0.55 }]}>{jobLabel}</Text>
-            <Text numberOfLines={1} style={[styles.jobId, loading && { opacity: 0.55 }]}>{job.id}</Text>
-            <Text numberOfLines={1} style={[styles.jobStatus, loading && { opacity: 0.55 }]}>{jobStatus}</Text>
+            <Text numberOfLines={1} style={[styles.jobLabel, pending && { opacity: 0.55 }]}>{jobLabel}</Text>
+            <Text numberOfLines={1} style={[styles.jobId, pending && { opacity: 0.55 }]}>{job.id}</Text>
+            <Text numberOfLines={1} style={[styles.jobStatus, pending && { opacity: 0.55 }]}>{jobStatus}</Text>
           </>
         ) : (
           <Text
             selectable={open} {...selectionColorProps()}
-            numberOfLines={open && (!asData || command) ? undefined : 1}
-            style={[styles.message, { fontWeight: look.weight }, loading && { opacity: 0.55 }]}
+            numberOfLines={wrapMessage ? undefined : 1}
+            style={[styles.message, { fontWeight: look.weight }, pending && { opacity: 0.55 }]}
           >
             {translated ?? localized}
           </Text>
         )}
-        {at ? <Text style={styles.time}>{formatStamp(at)}</Text> : null}
-        {command ? <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={tokens.foregroundMuted} /> : null}
+        {at || command ? (
+          <View style={[styles.trailing, wrapMessage && styles.firstRow]}>
+            {at ? <Text style={styles.time}>{formatStamp(at)}</Text> : null}
+            {command ? <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={tokens.foregroundMuted} /> : null}
+          </View>
+        ) : null}
       </Pressable>
       {asData && open ? (
         <FadeIn style={styles.dataBlock}>
@@ -358,8 +388,9 @@ function NoticeCalloutContent({
         <View
           testID="notice-translation-slot" {...focusProps}
           pointerEvents={showTranslateSlot ? "auto" : "none"}
-          style={{ position: "absolute", right: 0, top: slotTop, opacity: showTranslateSlot ? 1 : 0 }}
+          style={{ position: "absolute", right: 0, top: timelineCard ? 0 : slotTop, height: timelineCard ? height : undefined, justifyContent: "center", opacity: showTranslateSlot ? 1 : 0 }}
         >
+          {timelineCard && showTranslateSlot && !keepRoom ? <RowActionFade tokens={tokens} card highlighted={rowHighlighted} /> : null}
           <InlineTranslateButtonWithTokens state={inline} tokens={tokens} testID="notice-translate" timeline alignRight />
         </View>
       ) : null}
@@ -373,7 +404,7 @@ function NoticeCalloutContent({
         {...(rootDataProps as object)}
         onPointerEnter={hoverProps.onHoverIn}
         onPointerLeave={hoverProps.onHoverOut}
-        style={styles.contentBox}
+        style={[styles.contentBox, timelineCard && timelineCardSurface(tokens)]}
       >
         {content}
       </View>
@@ -388,6 +419,8 @@ function NoticeCalloutContent({
       onPointerLeave={hoverProps.onHoverOut}
       style={styles.container}
     >
+      {timelineCard ? <View pointerEvents="none" style={[timelineCardSurface(tokens),
+        { position: "absolute", top: 0, bottom: 0, left: 0, right: gutter }]} /> : null}
       <View style={styles.noticeWrap}>
         <InlineTranslationNoticeWithTokens state={inline} tokens={tokens} />
       </View>

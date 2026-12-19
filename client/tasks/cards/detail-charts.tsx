@@ -23,6 +23,7 @@ import {
 import { formatTokens } from "./format";
 import { cardStrings } from "./strings";
 import type { TaskTokens } from "./tokens";
+import { formatFullStamp } from "../../ui/time";
 import { useHover } from "../../ui/use-hover";
 import { hoverFill } from "../hover-fill";
 import { tipProps } from "./card-hints";
@@ -422,6 +423,7 @@ export function TimelineChart(props: { timeline: Timeline; liveColor: string; to
         ))}
         {line.points.map((point, index) => {
           const last = index === lastIndex;
+          const hint = tipProps(formatFullStamp(new Date(point.at)));
           const color = last && line.live ? props.liveColor : null;
           const edge = index === 0 ? "start" : last ? "end" : "middle";
           const labelLeft = edge === "start" ? 0 : edge === "end" ? width - LABEL_WIDTH : at[index]! * width - LABEL_WIDTH / 2;
@@ -430,6 +432,7 @@ export function TimelineChart(props: { timeline: Timeline; liveColor: string; to
               {last && props.endMark ? (
                 <View
                   testID="detail-timeline-end-mark"
+                  {...hint}
                   style={{
                     position: "absolute",
                     top: 21 - END_MARK / 2,
@@ -446,6 +449,7 @@ export function TimelineChart(props: { timeline: Timeline; liveColor: string; to
                 </View>
               ) : (
                 <View
+                  {...hint}
                   style={{
                     position: "absolute",
                     top: 17,
@@ -548,21 +552,31 @@ export function SummaryTiles(props: { tiles: SummaryReadout[]; tokens: TaskToken
 }
 
 /** A hairline-outlined pill: a lead (dot, icon, mark) and its text. */
-export function Chip(props: { tokens: TaskTokens; lead?: React.ReactNode; text: string; tip: string; renderText?(text: string): React.ReactNode; muted?: boolean; compact?: boolean; height: number; font: number; testID?: string }) {
+export function Chip(props: { tokens: TaskTokens; lead?: React.ReactNode; text: string | null; suffix?: string; accessibilityLabel?: string; colors?: { background: string; text: string } | null; tip: string; renderText?(text: string): React.ReactNode; muted?: boolean; compact?: boolean; height: number; font: number; testID?: string }) {
   // Grows with the text size like the card's other controls, so larger text stays inside the pill.
   const height = taskControlHeight(props.height, useTasksFontScale());
   const { hovered, hoverProps } = useHover();
+  const iconOnly = props.text === null && !props.suffix;
+  const textStyle = {
+    fontSize: props.font,
+    lineHeight: Math.round(props.font * 1.25),
+    color: props.colors?.text ?? (props.muted ? props.tokens.foregroundMuted : props.tokens.foreground),
+  };
   return (
     <Pressable
       testID={props.testID}
+      accessibilityLabel={props.accessibilityLabel}
       {...hoverProps}
       {...tipProps(props.tip)}
-      style={({ pressed }) => ({ height, minWidth: height, maxWidth: "100%", paddingHorizontal: props.compact ? 9 : 8, borderRadius: height / 2, borderWidth: StyleSheet.hairlineWidth, borderColor: props.tokens.card.pillBorder, backgroundColor: hoverFill(props.tokens.card.background, props.tokens.foreground, hovered, pressed), flexDirection: "row", alignItems: "center", justifyContent: "center", gap: props.compact ? 6 : 5, ...webTransition })}
+      style={({ pressed }) => ({ height, minWidth: height, maxWidth: "100%", paddingHorizontal: iconOnly ? 0 : props.compact ? 9 : 8, borderRadius: height / 2, borderWidth: StyleSheet.hairlineWidth, borderColor: props.tokens.card.pillBorder, backgroundColor: hoverFill(props.colors?.background ?? props.tokens.card.background, props.tokens.foreground, hovered, pressed), flexDirection: "row", alignItems: "center", justifyContent: "center", gap: props.compact ? 6 : 5, ...webTransition })}
     >
       {props.lead}
-      <Text numberOfLines={1} style={{ fontSize: props.font, lineHeight: Math.round(props.font * 1.25), flexShrink: 1, color: props.muted ? props.tokens.foregroundMuted : props.tokens.foreground }}>
-        {props.renderText ? props.renderText(props.text) : props.text}
-      </Text>
+      {props.text !== null ? (
+        <Text numberOfLines={1} style={[textStyle, { flexShrink: 1 }]}>
+          {props.renderText ? props.renderText(props.text) : props.text}
+        </Text>
+      ) : null}
+      {props.suffix ? <Text numberOfLines={1} style={[textStyle, { flexShrink: 0 }]}>{props.suffix}</Text> : null}
     </Pressable>
   );
 }

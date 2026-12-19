@@ -114,6 +114,56 @@ describe("details keyboard routing", () => {
     expect(doc.removeEventListener).toHaveBeenCalledWith("keydown", expect.any(Function), true);
   });
 
+  it("leaves every key to a surface that owns its keys while focus is in it (the Tasks board in another pane)", () => {
+    const { target, key } = setup();
+    const close = vi.spyOn(detailsApi, "close").mockImplementation(() => {});
+    const toggleWrap = vi.fn();
+    const toggleRender = vi.fn();
+    const toggleFullscreen = vi.fn();
+    const next = vi.fn();
+    const dropPager = registerDetailsPager("agent-1", { prev: vi.fn(), next });
+    const dropActions = registerDetailsKeyboardActions("agent-1", { toggleWrap, toggleRender, toggleFullscreen });
+    const release = bindDetailsKeys("agent-1", () => true);
+    target.closest.mockImplementation(((selector: string) => (selector === "[data-bckeyowner]" ? {} : null)) as never);
+    for (const name of ["w", "r", "f", "]", "Escape"]) expect(key(name).defaultPrevented).toBe(false);
+    expect([toggleWrap, toggleRender, toggleFullscreen, next, close].every((spy) => spy.mock.calls.length === 0)).toBe(true);
+    target.closest.mockImplementation(() => null);
+    key("r");
+    expect(toggleRender).toHaveBeenCalledOnce();
+    release();
+    dropActions();
+    dropPager();
+  });
+
+  it("gives sidebar details both back keys without stealing edits or board shortcuts", () => {
+    const { key, target } = setup();
+    const close = vi.spyOn(detailsApi, "close").mockImplementation(() => {});
+    vi.spyOn(detailsApi, "back").mockReturnValue(false);
+    const owner = {};
+    target.closest.mockImplementation(((selector: string) => selector === "[data-bckeyowner]" ? owner : null) as never);
+    const release = bindDetailsKeys("agent-1", () => true, owner as HTMLElement);
+    expect(key("Backspace", { ctrlKey: true }).defaultPrevented).toBe(false);
+    expect(key("Backspace", { target: { ...target, isContentEditable: true } }).defaultPrevented).toBe(false);
+    expect(key("w").defaultPrevented).toBe(false);
+    expect(key("Escape").immediateStopped).toBe(true);
+    expect(key("Backspace").immediateStopped).toBe(true);
+    expect(close).toHaveBeenCalledTimes(2);
+    release();
+  });
+
+  it("returns Escape to the view a link opened over before it closes the panel", () => {
+    const { key } = setup();
+    const close = vi.spyOn(detailsApi, "close").mockImplementation(() => {});
+    const back = vi.spyOn(detailsApi, "back").mockReturnValueOnce(true).mockReturnValueOnce(false);
+    const release = bindDetailsKeys("agent-1", () => true);
+    expect(key("Escape").immediateStopped).toBe(true);
+    expect(back).toHaveBeenCalledWith("agent-1");
+    expect(close).not.toHaveBeenCalled();
+    key("Escape");
+    expect(close).toHaveBeenCalledWith("agent-1");
+    release();
+  });
+
   it("steps ← → through the shell's own step while one is registered", () => {
     const { key } = setup();
     const storeStep = vi.spyOn(detailsApi, "step");

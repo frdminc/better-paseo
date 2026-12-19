@@ -74,10 +74,12 @@ export function summarizeAgentRow(view: ToolCallView): AgentRow | undefined {
     const agent = view.subAgent;
     const actions = agent.actions?.length ?? 0;
     const failed = view.status === "failed";
-    const type = agent.subAgentType ? agent.subAgentType[0]!.toUpperCase() + agent.subAgentType.slice(1) : undefined;
+    const target = firstLine(agent.description) ?? agent.subAgentType ?? "Agent task";
+    const label = agent.subAgentType ? agent.subAgentType[0]!.toUpperCase() + agent.subAgentType.slice(1) : undefined;
+    const type = label?.toLowerCase() === target.toLowerCase() ? undefined : label;
     return {
       verb: view.status === "running" ? "Running subtask" : failed ? "Subtask failed" : "Subtask",
-      target: firstLine(agent.description) ?? agent.subAgentType ?? "Agent task",
+      target,
       meta: failed ? compact([type, failure]) :
         compact([type, actions > 0 ? `${actions} action${actions === 1 ? "" : "s"}` : undefined]),
       tone: failed ? "danger" : "default", icon: "Workflow",
@@ -166,7 +168,10 @@ const CATALOG_WORDS: Record<PaseoCatalogData["kind"], { running: string; done: s
   provider: { running: "Inspecting provider", done: "Provider", icon: "ScanSearch" },
 };
 
-/** The provider catalog reads as what it found: "Providers 7 available", "Models Codex · 7 models". */
+/**
+ * The provider catalog reads as what it found: "Providers 7 available", "Models Codex · 7 models".
+ * An answer with no readable list shows no count: "0" is kept for a list the daemon sent empty.
+ */
 function catalogRow(catalog: PaseoCatalogData, status: string, failure: string | undefined): AgentRow {
   const words = CATALOG_WORDS[catalog.kind];
   const provider = providerName(catalog.provider);
@@ -175,16 +180,18 @@ function catalogRow(catalog: PaseoCatalogData, status: string, failure: string |
   if (status === "running") return { ...base, verb: words.running, target: provider };
   switch (catalog.kind) {
     case "providers": {
-      const providers = catalog.providers ?? [];
+      const providers = catalog.providers;
+      if (!providers) return { ...base, verb: words.done };
       const available = providers.filter((entry) => entry.available).length;
       return { ...base, verb: words.done, target: `${available} available`,
         meta: available < providers.length ? [`${providers.length - available} unavailable`] : [] };
     }
     case "models": {
-      const models = catalog.models ?? [];
-      return { ...base, verb: words.done, target: provider, meta: [count(models.length, "model")] };
+      const models = catalog.models;
+      return { ...base, verb: words.done, target: provider, meta: models ? [count(models.length, "model")] : [] };
     }
-    case "profiles": return { ...base, verb: words.done, target: count(catalog.profiles?.length ?? 0, "profile") };
+    case "profiles": return { ...base, verb: words.done,
+      target: catalog.profiles ? count(catalog.profiles.length, "profile") : undefined };
     case "provider": {
       const found = catalog.providers?.[0];
       return { ...base, verb: words.done, target: found?.label ?? provider,
@@ -201,7 +208,7 @@ export function shortAgentId(id: string): string {
 
 const PROVIDER_NAMES: Record<string, string> = {
   claude: "Claude", codex: "Codex", cursor: "Cursor", grok: "Grok", gemini: "Gemini", copilot: "Copilot",
-  opencode: "OpenCode", omp: "OMP", pi: "Pi", antigravity: "Antigravity", deepseek: "DeepSeek", ollama: "Ollama",
+  opencode: "OpenCode", omp: "OMP", pi: "Pi", antigravity: "Antigravity", minimax: "MiniMax", deepseek: "DeepSeek", kiro: "Kiro", ollama: "Ollama",
 };
 
 /** `cursor/grok-4.7` names its harness first. */

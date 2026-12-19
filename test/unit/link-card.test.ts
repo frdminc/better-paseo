@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { shortenHome } from "../../client/paths/format-path";
-import { cardTitle, forgetPaneTitles, LINK_CARD, fileLinkCardTarget, fileLinkCardText, linkCardText, onCardTitle, placeLinkCard, titleKey } from "../../client/components/link-card-model";
+import { fileOpenMark } from "../../client/components/marks";
+import { fileOpenTip, cardTitle, forgetPaneTitles, LINK_CARD, fileLinkCardTarget, fileLinkCardText, linkCardText, linkFragmentIndex, onCardTitle, placeLinkCard, titleKey } from "../../client/components/link-card-model";
 
 // Each test asks for titles in its own pane, so no cache carries over.
 let serial = 0;
@@ -9,7 +10,26 @@ afterEach(() => { pane = `pane-test-${++serial}`; });
 const view = { width: 1280, height: 800 };
 const card = { width: 340, height: 96 };
 
+it("uses the settings icon and localized name for the file opener", () => {
+  expect(fileOpenMark("system")).toBe("editor:system-file");
+  expect(fileOpenTip("system", true)).toBe("用系统应用打开");
+  expect(fileOpenMark("vscode")).toBe("editor:vscode");
+  expect(fileOpenTip("vscode", true)).toBe("用 VS Code 打开");
+  expect(fileOpenTip("vscode", false)).toBe("Open with VS Code");
+});
+
 describe("link card placement", () => {
+  it("anchors to the hovered fragment of a wrapped link and the first for keyboard focus", () => {
+    const lines = [
+      { left: 850, right: 910, top: 400, bottom: 420 },
+      { left: 30, right: 150, top: 426, bottom: 446 },
+    ];
+    expect(linkFragmentIndex(lines, { clientX: 870, clientY: 410 })).toBe(0);
+    expect(linkFragmentIndex(lines, { clientX: 60, clientY: 430 })).toBe(1);
+    expect(linkFragmentIndex(lines)).toBe(0);
+    expect(linkFragmentIndex(lines, { clientX: 60, clientY: 415 }, 1)).toBe(1);
+  });
+
   it("sits under the link, lined up a little left of it", () => {
     expect(placeLinkCard({ left: 300, top: 400, right: 420, bottom: 424 }, card, view))
       .toEqual({ left: 300 - LINK_CARD.lead, top: 424 + LINK_CARD.gap, above: false });

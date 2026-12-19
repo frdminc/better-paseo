@@ -1,18 +1,24 @@
 import React, { memo, useCallback, useState } from "react";
 import { Image, Pressable, StyleSheet, Text, View } from "react-native";
 import { withAlpha, type ExtendedThemeTokens } from "./theme-tokens";
-import { projectIconRadius } from "../tasks/cards/project-icon";
-import { faviconUrl, parseWebLink } from "../tools/web-link";
+import { parseWebLink } from "../tools/web-link";
 import { truncateMiddle } from "../paths/truncate-middle";
 import { DISCLOSURE_HEADER, RowIcon, RowText } from "../ui/disclosure-header";
 import { openLink } from "./open-link";
 import { unselectable } from "./selection";
-import { faviconFailed, faviconLoaded, settleFavicon } from "./favicon-cache";
+import { faviconFailed, faviconLoaded, settleFavicon, siteFaviconUrl } from "./favicon-cache";
+import { publicHost } from "../../shared/public-host";
+import { FaviconPlate } from "./favicon-plate";
 
 /**
  * A site's favicon, asked of the site itself. A globe stands in while it
  * loads and stays when the site has none; the favicon replaces it only once
  * drawn, so a transparent icon never shows the globe through it.
+ *
+ * The host comes from search results, which are untrusted text. Only a public
+ * name is asked, so drawing a row never requests this machine or the local
+ * network. A name that fails `publicHost` keeps the globe, as the prose
+ * renderers do.
  */
 export const Favicon = memo(function Favicon({ host, size, tokens }: {
   host: string; size: number; tokens: ExtendedThemeTokens;
@@ -27,19 +33,22 @@ export const Favicon = memo(function Favicon({ host, size, tokens }: {
     settleFavicon(host, true);
     setLoaded(true);
   }, [host]);
-  const radius = projectIconRadius(size);
   const frame = { width: size, height: size };
+  // A host that is not a public name is never asked, so it ends where a site
+  // without a favicon ends: the globe on its own, in the row's own flow.
+  const refused = failed || !publicHost(host);
   const globe = (
-    <View testID="web-favicon-globe" accessible={false} style={[styles.tile, frame, !failed ? styles.under : null]}>
+    <View testID="web-favicon-globe" accessible={false} style={[styles.tile, frame, !refused ? styles.under : null]}>
       <RowIcon name="Globe" size={size} color={tokens.foregroundMuted} />
     </View>
   );
-  if (failed) return globe;
+  if (refused) return globe;
   return (
     <View accessible={false} style={frame}>
       {loaded ? null : globe}
-      <Image testID="web-favicon-image" accessible={false} source={{ uri: faviconUrl(host) }} onError={onError} onLoad={onLoad}
-        resizeMode="contain" style={{ width: size, height: size, borderRadius: radius, opacity: loaded ? 1 : 0 }} />
+      {tokens.isDark && loaded ? <FaviconPlate size={size} /> : null}
+      <Image testID="web-favicon-image" accessible={false} source={{ uri: siteFaviconUrl(host) }} onError={onError} onLoad={onLoad}
+        resizeMode="contain" style={{ width: size, height: size, borderRadius: size / 2, opacity: loaded ? 1 : 0 }} />
     </View>
   );
 });
@@ -51,9 +60,17 @@ export const FaviconStack = memo(function FaviconStack({ hosts, tokens }: {
   hosts: readonly string[]; tokens: ExtendedThemeTokens;
 }) {
   if (hosts.length === 0) return null;
+  // Leave one point of separation outside the dark plate as well.
+  const edge = tokens.isDark ? -2 : -1;
   return (
     <View testID="web-favicon-stack" accessible={false} style={styles.stack}>
-      {hosts.slice(0, STACK_MAX).map((host) => <Favicon key={host} host={host} size={14} tokens={tokens} />)}
+      {hosts.slice(0, STACK_MAX).map((host, index) => (
+        <View key={host} style={index > 0 ? styles.overlap : undefined}>
+          {index > 0 ? <View style={{ position: "absolute", top: edge, bottom: edge, left: edge, right: edge,
+            borderRadius: 7 - edge, backgroundColor: tokens.surface0 }} /> : null}
+          <Favicon host={host} size={14} tokens={tokens} />
+        </View>
+      ))}
     </View>
   );
 });
@@ -137,7 +154,8 @@ export const WebResultRow = memo(function WebResultRow({ title, url, tokens, tit
 const styles = StyleSheet.create({
   tile: { alignItems: "center", justifyContent: "center" },
   under: { position: "absolute", left: 0, top: 0 },
-  stack: { flexDirection: "row", alignItems: "center", gap: 3, marginRight: 6 },
+  stack: { flexDirection: "row", alignItems: "center", marginRight: 6 },
+  overlap: { marginLeft: -5 },
   target: { flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 },
   // The weight a result row gives its domain, so both read as one style.
   host: { flexShrink: 0, maxWidth: "60%", fontWeight: "500" },

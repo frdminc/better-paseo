@@ -1,6 +1,7 @@
 import React from "react";
 import TestRenderer, { act, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PathContext } from "../../client/ui/path-context";
 import type { ImageFile } from "../../client/image-file";
 
 type ImageRpcInput = { cwd: string; path: string; known?: string };
@@ -13,20 +14,27 @@ type ImageRpcOutput = {
   error: string | null;
   version?: string | null;
   unchanged?: boolean;
+  importPath?: string;
 };
 
-const { mockLoad } = vi.hoisted(() => ({
+const { mockLoad, mockHostLoad, hostRpcState } = vi.hoisted(() => ({
   mockLoad: vi.fn<(input: ImageRpcInput) => Promise<ImageRpcOutput>>(),
+  mockHostLoad: vi.fn<(serverId: string, input: ImageRpcInput) => Promise<ImageRpcOutput>>(),
+  hostRpcState: { supported: true },
 }));
 
 vi.mock("@getpaseo/plugin/client", async () => {
   const React = await import("react");
   return {
     useRpc: () => React.useCallback((input: ImageRpcInput) => mockLoad(input), []),
+    useHostRpc: () => {
+      const call = React.useCallback((serverId: string, input: ImageRpcInput) => mockHostLoad(serverId, input), []);
+      return hostRpcState.supported ? call : undefined;
+    },
   };
 });
 
-import { KEPT_IMAGE_CHARS, resetKeptImages, useImageFile } from "../../client/image-file";
+import { KEPT_IMAGE_CHARS, readShownImage, resetKeptImages, useImageFile } from "../../client/image-file";
 import { disablePerf, enablePerf, perfSnapshot, resetPerf } from "../../client/debug/perf";
 import "./helpers/quiet-renderer";
 
@@ -149,6 +157,8 @@ afterEach(() => {
   for (const renderer of renderers) act(() => renderer.unmount());
   renderers = new Set();
   mockLoad.mockReset();
+  mockHostLoad.mockReset();
+  hostRpcState.supported = true;
   resetKeptImages();
   disablePerf();
   resetPerf();
@@ -383,6 +393,71 @@ describe("useImageFile", () => {
     expect(fileFor(renderer, "first")).toEqual(firstFile);
     await advanceFrame();
     expect(fileFor(renderer, "second")).toEqual(firstFile);
+  });
+
+  it("isolates the same image path across agents in one workspace", async () => {
+    mockLoad.mockResolvedValueOnce({ ...firstResult, version: "v1" }).mockResolvedValueOnce(secondResult);
+    const view = (agentId: string) => React.createElement(PathContext.Provider, {
+      value: { agentId, cwd: "/workspace", roots: [], mode: "relative" },
+    }, consumers([{ id: "shot", cwd: "/workspace", path: "/tmp/shot.png" }]));
+    let renderer!: ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(view("a")); });
+    renderers.add(renderer);
+    await flushResolvedReads();
+    expect(fileFor(renderer, "shot")).toEqual(firstFile);
+    act(() => renderer.update(view("b")));
+    expect(fileFor(renderer, "shot")).toBeNull();
+    await flushResolvedReads();
+    expect(mockLoad).toHaveBeenLastCalledWith({ agentId: "b", cwd: "/workspace", path: "/tmp/shot.png" });
+    expect(fileFor(renderer, "shot")).toEqual(secondFile);
+  });
+
+  it.each([
+    ["different galleries", undefined, undefined],
+    ["identical galleries", 10000, 23000],
+  ] as const)("keeps previews and quoted bytes separate for replies with %s", async (_, timeA, timeB) => {
+    const path = "/tmp/shot.png";
+    const before = [path, "/tmp/detail.png"];
+    const after = timeA === undefined ? [...before].reverse() : before;
+    mockLoad.mockResolvedValueOnce({ ...firstResult, version: "v1" }).mockResolvedValueOnce(secondResult);
+    const view = (imageBatch: string[], imageReplyAt?: number) => React.createElement(PathContext.Provider, {
+      value: { agentId: "a", imageBatch, imageReplyAt, cwd: "/workspace", roots: [], mode: "relative" },
+    }, consumers([{ id: "shot", cwd: "/workspace", path }]));
+    let renderer!: ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(view(before, timeA)); });
+    renderers.add(renderer);
+    await flushResolvedReads();
+    expect(fileFor(renderer, "shot")).toEqual(firstFile);
+    act(() => renderer.update(view(after, timeB)));
+    expect(fileFor(renderer, "shot")).toBeNull();
+    await flushResolvedReads();
+    expect(mockLoad).toHaveBeenLastCalledWith({ agentId: "a", cwd: "/workspace", path, imageBatch: after, imageReplyAt: timeB });
+    expect(fileFor(renderer, "shot")).toEqual(secondFile);
+    await expect(readShownImage(mockLoad, "/workspace", path, "a", before, timeA)).resolves.toEqual(firstFile);
+    await expect(readShownImage(mockLoad, "/workspace", path, "a", after, timeB)).resolves.toEqual(secondFile);
+    expect(mockLoad).toHaveBeenCalledTimes(2);
+  });
+
+  it("imports only on request and shares the result with the gallery and quote action", async () => {
+    const path = "~/shots/test.png";
+    const importPath = "/home/alice/shots/test.png";
+    const input = { agentId: "a", imageBatch: [path], imageReplyAt: 23, cwd: "/workspace" };
+    mockLoad.mockResolvedValueOnce({ ...firstResult, dataUri: null, error: "Image is outside the workspace", importPath })
+      .mockResolvedValueOnce({ ...secondResult, version: "attachment:test" });
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(PathContext.Provider, {
+        value: { ...input, roots: [], mode: "relative" },
+      }, consumers([{ id: "shot", cwd: input.cwd, path }])));
+    });
+    renderers.add(renderer);
+    await flushResolvedReads();
+    expect(mockLoad).toHaveBeenCalledTimes(1);
+    await act(async () => { await fileFor(renderer, "shot")!.importImage!(); });
+    expect(mockLoad).toHaveBeenLastCalledWith({ ...input, path, importPath });
+    expect(fileFor(renderer, "shot")).toEqual(secondFile);
+    await expect(readShownImage(mockLoad, input.cwd, path, "a", [path], 23)).resolves.toEqual(secondFile);
+    expect(mockLoad).toHaveBeenCalledTimes(2);
   });
 
   it("keeps different cwd and path pairs separate, including delimiter collisions", async () => {
@@ -660,4 +735,53 @@ describe("useImageFile", () => {
       expect(mockLoad).toHaveBeenLastCalledWith({ cwd: "/w", path: "huge.png" });
     });
   });
+
+  describe("remote hosts", () => {
+    it("reads foreign images through useHostRpc and keeps local and remote caches separate", async () => {
+      mockLoad.mockResolvedValueOnce({ ...firstResult, version: "v-local" });
+      mockHostLoad.mockResolvedValueOnce({ ...secondResult, version: "v-remote" });
+
+      const local = mount([{ id: "local", path: "shot.png", cwd: "/workspace" }]);
+      await flushResolvedReads();
+      expect(fileFor(local, "local")).toEqual(firstFile);
+
+      let remote!: ReactTestRenderer;
+      act(() => {
+        remote = TestRenderer.create(React.createElement(PathContext.Provider, {
+          value: { roots: [], cwd: "/workspace", mode: "relative", foreign: true, remoteHostId: "studio", agentId: "agent-1", imageBatch: ["shot.png"] },
+        }, consumers([{ id: "remote", cwd: "/workspace", path: "shot.png" }])));
+      });
+      renderers.add(remote);
+      await flushResolvedReads();
+
+      expect(mockLoad).toHaveBeenCalledTimes(1);
+      expect(mockHostLoad).toHaveBeenCalledTimes(1);
+      expect(mockHostLoad).toHaveBeenCalledWith("studio", {
+        cwd: "/workspace",
+        path: "shot.png",
+        agentId: "agent-1",
+        imageBatch: ["shot.png"],
+        imageReplyAt: undefined,
+      });
+      expect(fileFor(remote, "remote")).toEqual(secondFile);
+      expect(fileFor(local, "local")).toEqual(firstFile);
+    });
+
+    it("does not read foreign images on the local server when useHostRpc is unavailable", async () => {
+      hostRpcState.supported = false;
+      let remote!: ReactTestRenderer;
+      act(() => {
+        remote = TestRenderer.create(React.createElement(PathContext.Provider, {
+          value: { roots: [], cwd: "/workspace", mode: "relative", foreign: true, remoteHostId: "studio" },
+        }, consumers([{ id: "remote", cwd: "/workspace", path: "shot.png" }])));
+      });
+      renderers.add(remote);
+      await flushResolvedReads();
+
+      expect(mockLoad).not.toHaveBeenCalled();
+      expect(mockHostLoad).not.toHaveBeenCalled();
+      expect(fileFor(remote, "remote")).toBeNull();
+    });
+  });
 });
+

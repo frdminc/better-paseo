@@ -18,20 +18,21 @@ import type { Detent } from "../contracts";
 import { detentHeights, releaseDetent, settleMs } from "../detent-model";
 import { toolbarLabel } from "../../i18n/toolbar-strings";
 import { useEnhancerPreferences } from "../../preferences";
-import { DETAILS_MOTION, animate, animateLayout } from "./motion";
+import { DETAILS_MOTION, animate, animateLayout, useNativeAnimatedValue } from "./motion";
 import { OVERDRAG, panelResponder, type DragTarget } from "./gestures";
+import { PanelSurface } from "../chrome/bottom-fade";
 import { detailsPalette } from "./scrim";
 import type { Insets } from "./safe-area";
 import type { BodyWatch } from "./body-handover";
 import { keepOffWindowDrag } from "./web-layer";
 import { DESKTOP_OVERLAY } from "../../ui/tokens/motion";
 import { edgeShadow, edgeTone } from "../../ui/edge";
-import { SHEET_CORNER, SHEET_HANDLE, TABLET_SHEET, panelShadow } from "../../ui/tokens/sheet";
+import { DESKTOP_SHEET_GAP, SHEET_CORNER, SHEET_HANDLE, TABLET_SHEET, panelShadow } from "../../ui/tokens/sheet";
 
 /** The handle's strip: the host sheet's 30 × 4 bar, centred in a row a finger can take. */
 export const HANDLE = SHEET_HANDLE.strip;
 export const CORNER = SHEET_CORNER;
-const WEB_FLOATING = { fit: 0.5, topGap: 24, bottomGap: 12 } as const;
+const WEB_FLOATING = { fit: 0.5, topGap: 24, bottomGap: DESKTOP_SHEET_GAP } as const;
 
 export type BottomForm = "drawer" | "floating";
 
@@ -59,12 +60,15 @@ const STEP_MEASURE_MS = 400;
 
 export interface BottomPanelProps {
   form: BottomForm;
+  inSidebar?: boolean;
+  /** The sidebar drawer also accepts mouse drags across embedded files. */
+  mouseDrag?: boolean;
   /** The open block. */
   blockId: string;
   /** The body's reports (native), for the new content's height. */
   body: BodyWatch;
   tokens: ExtendedThemeTokens;
-  stage: { width: number; height: number; gutter?: number; viewportTop?: number };
+  stage: { width: number; height: number; gutter?: number; viewportTop?: number; viewportBottom?: number; scrimTop?: number };
   insets: Insets;
   detent: Detent;
   reduced: boolean;
@@ -94,7 +98,7 @@ export interface BottomPanelProps {
   bottomPad: number;
   /** Height the detents divide. */
   available: number;
-  /** The floating panel's hard ceiling under the native timeline viewport top. */
+  /** The floating panel's hard ceiling under the timeline viewport top. */
   maxHeight?: number;
   children: ReactNode;
 }
@@ -109,6 +113,10 @@ export function floatingBottom(insets: Insets): number {
   return insets.bottom + (Platform.OS === "web" ? WEB_FLOATING.bottomGap : TABLET_SHEET.bottomGap);
 }
 
+function usesDesktopOverlay(props: BottomPanelProps) {
+  return Platform.OS === "web" && props.form === "floating" && !props.inSidebar;
+}
+
 export function BottomPanel(props: BottomPanelProps) {
   const { tokens, detent, reduced, available, maxHeight } = props;
   const language = useEnhancerPreferences().language;
@@ -117,28 +125,38 @@ export function BottomPanel(props: BottomPanelProps) {
   const cap = panelHeights(props.form, Number.POSITIVE_INFINITY, available, maxHeight).fit;
   const capRef = useRef(cap);
   capRef.current = cap;
-  // The panel's own height at fit, as last laid out; null before the first layout.
+  const initialFull = panelHeights(props.form, Number.POSITIVE_INFINITY, available, maxHeight).full;
+  // Opening straight at full lays out at full height from the first render,
+  // avoiding a mid-slide height jump and a redundant layout animation.
   const [measured, setMeasured] = useState<number | null>(null);
   // Set height (full, a drag, a settle) rather than the content's, up to the cap.
-  const [fixed, setFixed] = useState(false);
+  const [fixed, setFixed] = useState(props.detent === "full");
   // A height within a point of the cap is the cap: the content passes it.
   const capped = measured !== null && measured >= cap - 1;
-  const heights = useMemo(
-    () => panelHeights(props.form, capped ? Number.POSITIVE_INFINITY : measured ?? 0, available, maxHeight),
-    [props.form, capped, measured, available, maxHeight],
-  );
+  const mouseResizable = Platform.OS === "web" && props.form === "floating" && maxHeight !== undefined;
+  const [resized, setResized] = useState<number | null>(null);
+  const custom = mouseResizable ? resized : null;
+  const heights = useMemo(() => {
+    const sizes = panelHeights(props.form, capped ? Number.POSITIVE_INFINITY : measured ?? 0, available, maxHeight);
+    if (custom !== null) sizes.fit = Math.min(custom, sizes.full);
+    return sizes;
+  }, [props.form, capped, measured, available, maxHeight, custom]);
   const heightsRef = useRef(heights);
   heightsRef.current = heights;
-  const height = useRef(new Animated.Value(0)).current;
+  const height = useRef(new Animated.Value(props.detent === "full" ? initialFull : 0)).current;
   // The first layout (the measure) happens in place and unseen, as the press
   // preview's does: never translated off the screen, where native text and
   // images laid out there stayed blank until a later layout.
-  const translate = useRef(new Animated.Value(0)).current;
-  const opacity = useRef(new Animated.Value(props.entrance === "none" ? 1 : 0)).current;
-  const backdrop = useRef(new Animated.Value(props.entrance === "none" ? 1 : 0)).current;
+  const translate = useNativeAnimatedValue(0);
+  const opacity = useNativeAnimatedValue(props.entrance === "none" ? 1 : 0);
+  const backdrop = useNativeAnimatedValue(props.entrance === "none" ? 1 : 0);
   // What the values hold; Animated values are not read back while they move.
-  const now = useRef({ height: 0, translate: 0 });
+  const now = useRef({ height: props.detent === "full" ? initialFull : 0, translate: 0 });
   const entered = useRef(false);
+  const slidingIn = useRef(false);
+  const deferredMeasured = useRef<number | null>(null);
+  const alive = useRef(true);
+  useEffect(() => () => { alive.current = false; }, []);
   const dragging = useRef(false);
   // A drag ends with a press on the handle it moved with: that press must not switch the detent back.
   const dragged = useRef(false);
@@ -179,24 +197,41 @@ export function BottomPanel(props: BottomPanelProps) {
 
   const onLayout = useCallback((event: LayoutChangeEvent) => {
     const laid = Math.round(event.nativeEvent.layout.height);
-    if (fixedRef.current || laid <= 0) return;
+    if (laid <= 0) return;
+    if (fixedRef.current) {
+      if (!entered.current) setMeasured(laid);
+      return;
+    }
     now.current.height = laid;
+    // Defer height-measurement commits while the native slide-in is running so
+    // Fabric does not overwrite the live native transform with the stale JS value.
+    if (slidingIn.current) {
+      deferredMeasured.current = laid;
+      return;
+    }
     setMeasured(laid);
   }, []);
 
   // The first layout measured the content: open at the asked detent, from where the entrance says.
   useEffect(() => {
     if (measured === null || entered.current) return;
-    entered.current = true;
     const now0 = latest.current;
     if (now0.detent === "full") {
-      fixedRef.current = true;
-      setFixed(true);
-      setHeight(heightsRef.current.full);
+      if (!fixedRef.current) {
+        fixedRef.current = true;
+        setHeight(heightsRef.current.full);
+        setFixed(true);
+        return;
+      }
+      if (now.current.height !== heightsRef.current.full) {
+        setHeight(heightsRef.current.full);
+      }
     }
+    entered.current = true;
     const panel = now.current.height;
     if (now0.entrance === "slide" && !now0.reduced) {
-      if (Platform.OS === "web" && now0.form === "floating") {
+      if (usesDesktopOverlay(now0)) {
+        animate(backdrop, 1, DESKTOP_OVERLAY.ms, undefined, "linear");
         setTranslate(DESKTOP_OVERLAY.shift);
         opacity.setValue(DESKTOP_OVERLAY.opacity);
         now.current.translate = 0;
@@ -208,6 +243,7 @@ export function BottomPanel(props: BottomPanelProps) {
       setTranslate(panel);
       opacity.setValue(1);
       now.current.translate = 0;
+      slidingIn.current = true;
       // iOS draws a selectable text's string when it is next displayed; one
       // that changed while the panel was below the screen (highlighting that
       // landed late) stayed blank until a relayout. At rest, the text that
@@ -215,14 +251,20 @@ export function BottomPanel(props: BottomPanelProps) {
       // rest stays mounted, since mounting it all again flashed the body.
       const ios = Platform.OS === "ios";
       if (ios) now0.body.slideIn();
-      animate(translate, 0, DETAILS_MOTION.openMs, ios ? () => latest.current.body.redraw() : undefined);
+      animate(translate, 0, DETAILS_MOTION.openMs, () => {
+        slidingIn.current = false;
+        const pending = deferredMeasured.current;
+        deferredMeasured.current = null;
+        if (alive.current && pending !== null && !fixedRef.current) setMeasured(pending);
+        if (ios) latest.current.body.redraw();
+      });
       animate(backdrop, 1, DETAILS_MOTION.scrimMs, undefined, "linear");
     } else if (now0.entrance !== "none") {
       const ms = now0.reduced ? DETAILS_MOTION.reducedMs : DETAILS_MOTION.formInMs;
       animate(opacity, 1, ms);
       animate(backdrop, 1, ms, undefined, "linear");
     }
-  }, [measured, opacity, backdrop, translate, setHeight, setTranslate]);
+  }, [measured, fixed, opacity, backdrop, translate, setHeight, setTranslate]);
 
   // The resting top, for the timeline sync: the stage's height less the panel's resting box.
   const restingTop = measured === null ? null
@@ -237,12 +279,14 @@ export function BottomPanel(props: BottomPanelProps) {
     if (settling.current === detent) return;
     const ms = latest.current.reduced ? 0 : DETAILS_MOTION.detentMs;
     if (detent === "full") {
+      if (fixedRef.current && Math.abs(now.current.height - heights.full) < 1) return;
       fix();
       moveHeight(heights.full, ms);
     } else if (fixedRef.current) {
-      moveHeight(heights.fit, ms, free);
+      if (custom !== null && now.current.height === heights.fit) return;
+      moveHeight(heights.fit, ms, custom === null ? free : undefined);
     }
-  }, [detent, heights.full, heights.fit, fix, free, moveHeight]);
+  }, [detent, heights.full, heights.fit, custom, fix, free, moveHeight]);
 
   // Keep the phone drawer still while navigating; the floating panel fits the new block.
   const panelRef = useRef<View>(null);
@@ -305,11 +349,14 @@ export function BottomPanel(props: BottomPanelProps) {
     };
   }, [props.blockId, fix, free, moveHeight]);
 
+  // Reopening must also cancel an opacity-only exit under reduced motion.
+  const exiting = useRef(false);
   // Closed: down off the screen (or a fade), then gone.
   useEffect(() => {
     if (!props.leaving) {
       // Opened again while leaving: back up.
-      if (entered.current && now.current.translate !== 0) {
+      if (entered.current && exiting.current) {
+        exiting.current = false;
         now.current.translate = 0;
         animate(translate, 0, latest.current.reduced ? 0 : DETAILS_MOTION.detentMs);
         animate(opacity, 1, 0);
@@ -317,11 +364,10 @@ export function BottomPanel(props: BottomPanelProps) {
       }
       return;
     }
+    slidingIn.current = false;
+    deferredMeasured.current = null;
+    exiting.current = true;
     const done = () => latest.current.onExited();
-    if (Platform.OS === "web" && latest.current.form === "floating") {
-      done();
-      return;
-    }
     if (!entered.current) {
       done();
       return;
@@ -329,6 +375,13 @@ export function BottomPanel(props: BottomPanelProps) {
     if (latest.current.reduced) {
       animate(opacity, 0, DETAILS_MOTION.reducedMs, done);
       animate(backdrop, 0, DETAILS_MOTION.reducedMs, undefined, "linear");
+      return;
+    }
+    if (usesDesktopOverlay(latest.current)) {
+      now.current.translate = DESKTOP_OVERLAY.shift;
+      animate(translate, DESKTOP_OVERLAY.shift, DESKTOP_OVERLAY.ms, undefined, "overlay");
+      animate(backdrop, 0, DESKTOP_OVERLAY.ms, undefined, "linear");
+      animate(opacity, 0, DESKTOP_OVERLAY.ms, done, "overlay");
       return;
     }
     now.current.translate = now.current.height;
@@ -349,12 +402,14 @@ export function BottomPanel(props: BottomPanelProps) {
       else translate.setValue(0);
       moveHeight(target, ms, () => {
         settling.current = null;
-        if (next === "fit") free();
+        if (next === "fit" && custom === null) free();
       });
       if (next !== latest.current.detent) latest.current.onDetent(next);
     };
     return {
       begin() {
+        slidingIn.current = false;
+        deferredMeasured.current = null;
         dragging.current = true;
         dragged.current = true;
         fix();
@@ -390,7 +445,7 @@ export function BottomPanel(props: BottomPanelProps) {
         settle(latest.current.detent, 0);
       },
     };
-  }, [fix, free, moveHeight, setHeight, setTranslate, translate]);
+  }, [fix, free, moveHeight, setHeight, setTranslate, translate, custom]);
   props.dragRef.current = drag;
 
   const handlePan = useMemo(() => panelResponder({
@@ -428,6 +483,70 @@ export function BottomPanel(props: BottomPanelProps) {
     }),
   }), [drag, lift]);
   props.body.setPanHandlers(bodyPan.panHandlers as unknown as Record<string, unknown>);
+
+  // Mouse resizing is continuous. Keep the last chosen height as the return
+  // point for both the handle and the toolbar's maximize button.
+  const handleRef = useRef<View>(null);
+  useLayoutEffect(() => {
+    const mouseDrawer = Platform.OS === "web" && props.mouseDrag;
+    if ((!mouseResizable && !mouseDrawer) || !handleRef.current) return;
+    const handle = handleRef.current as unknown as HTMLElement;
+    const panel = panelRef.current as unknown as HTMLElement;
+    let start: { y: number; height: number; min: number } | null = null;
+    let travel = 0;
+    const down = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse" || event.button !== 0) return;
+      // A new press can arrive before the timer clears the previous drag.
+      dragged.current = false;
+      event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
+      const body = panel.querySelector<HTMLElement>('[data-testid="hover-preview-body"]');
+      const height = panel.getBoundingClientRect().height;
+      const min = body ? height - body.clientHeight + 40 : height;
+      start = { y: event.clientY, height, min: Math.min(height, min) };
+    };
+    const move = (event: PointerEvent) => {
+      if (!start) return;
+      const dy = start.y - event.clientY;
+      if (!dragging.current && Math.abs(dy) < 3) return;
+      if (mouseDrawer) {
+        if (!dragging.current) drag.begin();
+        travel = -dy;
+        drag.move(travel);
+        return;
+      }
+      dragging.current = true;
+      dragged.current = true;
+      fix();
+      setHeight(Math.min(heightsRef.current.full, Math.max(start.min, start.height + dy)));
+    };
+    const end = () => {
+      if (!start) return;
+      start = null;
+      // Snap drawers by mouse travel, even when the pointer crossed a file iframe.
+      if (mouseDrawer) {
+        if (dragging.current) drag.end(travel, 0);
+        return;
+      }
+      if (!dragging.current) return;
+      dragging.current = false;
+      setTimeout(() => { dragged.current = false; }, 0);
+      const full = now.current.height >= heightsRef.current.full;
+      if (!full) setResized(now.current.height);
+      latest.current.onDetent(full ? "full" : "fit");
+    };
+    handle.addEventListener("pointerdown", down);
+    handle.addEventListener("pointermove", move);
+    // The last pointermove may lag behind the release. Apply its final position before capture ends.
+    handle.addEventListener("pointerup", move);
+    handle.addEventListener("lostpointercapture", end);
+    return () => {
+      handle.removeEventListener("pointerdown", down);
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", move);
+      handle.removeEventListener("lostpointercapture", end);
+    };
+  }, [mouseResizable, props.mouseDrag, drag, fix, setHeight]);
 
   const toggle = useCallback(() => {
     if (dragged.current) return;
@@ -478,16 +597,17 @@ export function BottomPanel(props: BottomPanelProps) {
         >
           <View testID="details-handle-zone" {...handlePan.panHandlers} style={[styles.handle, Platform.OS === "web" && styles.grab]}>
             <Pressable
+              ref={handleRef}
               testID="details-handle"
               accessibilityRole="button"
               accessibilityLabel={toolbarLabel(full ? "Shrink details" : "Expand details", language)}
               onPress={toggle}
-              style={styles.handlePress}
+              style={[styles.handlePress, mouseResizable && styles.grab]}
             >
               <View style={styles.grabber} />
             </Pressable>
           </View>
-          <View style={[styles.content, fixed && styles.contentFill]}>{props.children}</View>
+          <View style={[styles.content, fixed && styles.contentFill]}><PanelSurface.Provider value={tokens.surface0}>{props.children}</PanelSurface.Provider></View>
           {props.bottomPad > 0 ? <View style={{ height: props.bottomPad }} /> : null}
         </Animated.View>
       </Animated.View>

@@ -1,9 +1,7 @@
 /**
  * The floating bottom panel has four rounded corners and the drawer's
  * handle. It is centred in its pane and sits above the bottom safe area.
- * On iOS and Android a tap
- * outside closes it (nothing under the Modal reaches the timeline); on web
- * the timeline behind stays live.
+ * The scrim stays within the pane and consumes the dismissing press.
  */
 import React from "react";
 import { Platform } from "react-native";
@@ -17,10 +15,15 @@ export function FloatingPanel(props: FormPanelProps) {
   const { onOutside, ...panel } = props;
   const { stage, insets } = props;
   const width = floatingWidth(stage.width, stage.gutter);
-  const bottom = floatingBottom(insets);
-  // The native scroll viewport starts below the workspace tabs.
+  const baseBottom = floatingBottom(insets);
+  const bottom = stage.viewportBottom === undefined ? baseBottom : Math.max(baseBottom, Math.ceil(stage.height - stage.viewportBottom) + baseBottom);
+  // The preview scrolls below the model line, native timelines below the workspace tabs.
+  const topGap = Platform.OS === "web" ? 12 : TABLET_SHEET.topGap;
   const maxHeight = stage.viewportTop === undefined ? undefined
-    : Math.max(0, Math.floor(stage.height - bottom - Math.max(insets.top, stage.viewportTop) - TABLET_SHEET.topGap));
+    : Math.max(0, Math.floor(stage.height - bottom - Math.max(insets.top, stage.viewportTop) - topGap));
+  const available = stage.viewportBottom === undefined
+    ? availableHeight("floating", stage.height, insets)
+    : Math.max(0, stage.height - insets.top - bottom);
   return (
     <BottomPanel
       {...panel}
@@ -29,9 +32,9 @@ export function FloatingPanel(props: FormPanelProps) {
       frame={{ left: Math.round((stage.width - width) / 2), width, bottom }}
       corners="all"
       bottomPad={0}
-      available={availableHeight("floating", stage.height, insets)}
+      available={available}
       maxHeight={maxHeight}
-      behind={Platform.OS === "web" ? undefined : () => <OutsideCatcher onPress={onOutside} />}
+      behind={(opacity) => <OutsideCatcher opacity={opacity} top={stage.scrimTop} onPress={onOutside} />}
     />
   );
 }
